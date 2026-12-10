@@ -1,9 +1,7 @@
-"""libs/review_kit.py — Reviewer（复盘 / review）领域底层统计零件库。
+"""libs/review_kit.py — Reviewer（复盘 / review）领域标准能力库（仅依赖标准库/libs.core）。
 
-继承 Easel social_stats.py 确定性统计约定：
-- 安全除法 safe_div 除 0 返回 None
-- None 代表数据缺失，不伪造 0，并在覆盖率 coverage 中显式体现
-- 纯函数，无 I/O、无副作用
+提供：安全统计原语（safe_div / mean / median / coverage / pct_change）、
+互动综合分、Top N% 爆款划分、多维 Lift 归因表与画像增量候选提取。
 """
 from __future__ import annotations
 
@@ -26,12 +24,14 @@ def safe_div(
     denominator: float | None,
     default: float | None = None,
 ) -> float | None:
+    """安全除法：分母为 0 或任一参数为 None 时返回 default。"""
     if numerator is None or denominator is None or denominator == 0:
         return default
     return numerator / denominator
 
 
 def clean_numbers(values: Iterable[float | None]) -> list[float]:
+    """过滤 None / bool / NaN，返回可计算浮点数列表。"""
     out: list[float] = []
     for v in values:
         if isinstance(v, (int, float)) and not isinstance(v, bool) and not math.isnan(v):
@@ -40,12 +40,14 @@ def clean_numbers(values: Iterable[float | None]) -> list[float]:
 
 
 def mean(values: Iterable[float | None]) -> float | None:
+    """忽略缺失值的算术均值；无有效样本返回 None。"""
     xs = clean_numbers(values)
     r = safe_div(sum(xs), len(xs))
     return round(r, 4) if r is not None else None
 
 
 def median(values: Iterable[float | None]) -> float | None:
+    """忽略缺失值的中位数；无有效样本返回 None。"""
     xs = sorted(clean_numbers(values))
     n = len(xs)
     if n == 0:
@@ -56,6 +58,7 @@ def median(values: Iterable[float | None]) -> float | None:
 
 
 def coverage(values: Sequence[float | None]) -> float | None:
+    """计算指标有效值覆盖率（0~1）。"""
     if not values:
         return None
     r = safe_div(len(clean_numbers(values)), len(values))
@@ -63,6 +66,7 @@ def coverage(values: Sequence[float | None]) -> float | None:
 
 
 def pct_change(current: float | None, previous: float | None) -> float | None:
+    """计算环比/同比变化百分比；基数为 0/None 返回 None。"""
     if current is None or previous is None or previous == 0:
         return None
     return round(((current - previous) / previous) * 100.0, 2)
@@ -72,7 +76,7 @@ def engagement_score(
     record: dict[str, Any],
     weights: dict[str, float] | None = None,
 ) -> float | None:
-    """Compute weighted engagement score; returns None if all metric keys are missing."""
+    """计算加权互动综合分；全部数值指标缺失时返回 None。"""
     w = dict(DEFAULT_ENGAGEMENT_WEIGHTS)
     if weights:
         w.update(weights)
@@ -90,7 +94,7 @@ def split_top_group(
     scored_records: list[dict[str, Any]],
     top_ratio: float = 0.2,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], float]:
-    """Deterministically split records by `_score` into (top_group, normal_group, threshold)."""
+    """按 _score 确定性划分为 (top_group, normal_group, threshold)。"""
     if not scored_records:
         return [], [], 0.0
     ordered = sorted(
@@ -110,7 +114,7 @@ def dimension_lift_table(
     top_ids: set[str],
     min_group_size: int = 2,
 ) -> list[dict[str, Any]]:
-    """Compute per-dimension value performance and lift against overall mean score."""
+    """计算各维度取值（支持单值与列表标签）的均值、爆款率与相对全局均值的 Lift。"""
     overall_mean = mean(r["_score"] for r in scored_records)
     overall_top_rate = safe_div(len(top_ids), len(scored_records)) or 0.0
     rows: list[dict[str, Any]] = []
@@ -166,7 +170,7 @@ def extract_profile_deltas(
     reinforce_lift: float = 1.25,
     avoid_lift: float = 0.75,
 ) -> list[dict[str, Any]]:
-    """Turn high/low lift dimension patterns into structured profile-memory delta candidates."""
+    """将显著高/低 Lift 维度提取为可回流到账号画像的 reinforce / avoid 信号。"""
     deltas: list[dict[str, Any]] = []
     for row in lift_rows:
         lift = row.get("score_lift")

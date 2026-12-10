@@ -1,116 +1,60 @@
-"""libs/recon_kit.py — Recon（侦察）领域底层防踩坑零件库。
+"""libs/recon_kit.py — Recon（侦察）领域标准能力库（仅依赖 libs.core）。
 
-提供：HTTP 重试抓取、多格式时间归一化、HTML/CDATA 清洗、占位符过滤、
-URL/标题指纹去重、关键词匹配、以及标准「线索卡」构造器。
+提供：带退避重试的 HTTP 抓取、多格式/中文相对时间转 UTC、热度数值解析、
+关键词匹配、指纹去重与标准线索卡（Lead Card）构造。
 """
 from __future__ import annotations
 
-import hashlib
-import html
 import re
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any
 
-from libs.io_kit import InputInvalid, SourceUnavailable
+from libs.core.errors import SourceUnavailableError
+from libs.core.text import clean_text, fingerprint, normalize_url
 
 DEFAULT_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
     ),
-    "Accept": "application/json, application/xml, text/xml, text/html, */*;q=0.8",
+    "Accept": "*/*",
 }
 
-PLACEHOLDERS = {"", "暂无", "无", "N/A", "n/a", "NA", "TODO", "-", "--", "null", "None"}
-_TRACKING_PARAMS = {
-    "utm_source",
-    "utm_medium",
-    "utm_campaign",
-    "utm_term",
-    "utm_content",
-    "spm",
-    "from",
-    "isappinstalled",
-}
 _CN_TZ = timezone(timedelta(hours=8))
 
 
-def is_placeholder(value: Any) -> bool:
-    if value is None:
-        return True
-    return str(value).strip() in PLACEHOLDERS
-
-
-def clean_text(raw: Any, max_len: int | None = None) -> str:
-    """Strip CDATA, HTML tags, entities, and collapse whitespace."""
-    if raw is None:
-        return ""
-    text = str(raw).strip()
-    text = re.sub(r"^\s*<!\[CDATA\[|\]\]>\s*$", "", text)
-    text = re.sub(r"<[^>]+>", " ", text)
-    text = html.unescape(text)
-    text = re.sub(r"\s+", " ", text).strip()
-    if text in PLACEHOLDERS:
-        return ""
-    if max_len is not None and len(text) > max_len:
-        return text[: max_len - 1].rstrip() + "…"
-    return text
-
-
-def format_utc(dt: datetime) -> str:
-    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def parse_as_of(as_of: str | None) -> datetime:
-    """Parse an optional ISO-8601 as_of clock; defaults to current UTC time."""
-    if not as_of:
-        return datetime.now(timezone.utc)
-    raw = str(as_of).strip()
-    try:
-        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    except ValueError as exc:
-        raise InputInvalid(f"as_of must be ISO-8601 timestamp, got: {as_of!r}") from exc
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
-
-
 def parse_datetime(raw: Any, anchor: datetime | None = None) -> datetime | None:
-    """Parse RFC 2822, ISO-8601, common CN date strings, or relative CN times into UTC."""
+    """解析 RFC 2822、ISO-8601、常见中文日期及相对时间（如「3小时前」）为 UTC datetime。
+
+    Example:
+        dt = parse_datetime("2小时前", anchor=parse_as_of("2026-12-10T03:00:00Z"))
+    """
     text = clean_text(raw)
     if not text:
         return None
-    # Strip warning icons injected by legacy scripts (e.g. "⚠️ 2026-...")
     text = re.sub(r"^[^\w\d\u4e00-\u9fff]+", "", text).strip()
     if not text:
         return None
 
     now = (anchor or datetime.now(timezone.utc)).astimezone(_CN_TZ)
 
-    # 1. Relative Chinese timestamps
     if text in ("刚刚", "刚才"):
         return now.astimezone(timezone.utc)
-    m = re.fullmatch(r"(\d+)\s*分钟前", text)
-    if m:
+    if m := re.fullmatch(r"(\d+)\s*分钟前", text):
         return (now - timedelta(minutes=int(m.group(1)))).astimezone(timezone.utc)
-    m = re.fullmatch(r"(\d+)\s*小时前", text)
-    if m:
+    if m := re.fullmatch(r"(\d+)\s*小时前", text):
         return (now - timedelta(hours=int(m.group(1)))).astimezone(timezone.utc)
-    m = re.fullmatch(r"(\d+)\s*天前", text)
-    if m:
+    if m := re.fullmatch(r"(\d+)\s*天前", text):
         return (now - timedelta(days=int(m.group(1)))).astimezone(timezone.utc)
-    m = re.fullmatch(r"(今天|昨天)\s*(\d{1,2}):(\d{2})", text)
-    if m:
+    if m := re.fullmatch(r"(今天|昨天)\s*(\d{1,2}):(\d{2})", text):
         base = now if m.group(1) == "今天" else now - timedelta(days=1)
         dt = base.replace(hour=int(m.group(2)), minute=int(m.group(3)), second=0, microsecond=0)
         return dt.astimezone(timezone.utc)
 
-    # 2. ISO-8601
     try:
         dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
         if dt.tzinfo is None:
@@ -119,7 +63,6 @@ def parse_datetime(raw: Any, anchor: datetime | None = None) -> datetime | None:
     except ValueError:
         pass
 
-    # 3. RFC 2822 (RSS pubDate)
     try:
         dt = parsedate_to_datetime(text)
         if dt.tzinfo is None:
@@ -128,50 +71,17 @@ def parse_datetime(raw: Any, anchor: datetime | None = None) -> datetime | None:
     except Exception:
         pass
 
-    # 4. Common formats
     for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y/%m/%d %H:%M:%S", "%Y/%m/%d %H:%M", "%Y-%m-%d"):
         try:
-            dt = datetime.strptime(text, fmt).replace(tzinfo=_CN_TZ)
-            return dt.astimezone(timezone.utc)
+            return datetime.strptime(text, fmt).replace(tzinfo=_CN_TZ).astimezone(timezone.utc)
         except ValueError:
             continue
 
     return None
 
 
-def normalize_url(url: Any) -> str:
-    raw = clean_text(url)
-    if not raw:
-        return ""
-    parsed = urllib.parse.urlsplit(raw)
-    if parsed.scheme not in ("http", "https"):
-        return ""
-    query_pairs = [
-        (k, v)
-        for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=False)
-        if k.lower() not in _TRACKING_PARAMS
-    ]
-    cleaned = urllib.parse.urlunsplit(
-        (
-            parsed.scheme.lower(),
-            parsed.netloc.lower(),
-            parsed.path,
-            urllib.parse.urlencode(query_pairs),
-            "",
-        )
-    )
-    return cleaned
-
-
-def fingerprint(title: str, url: str = "") -> str:
-    """Deterministic lead ID derived from normalized URL (preferred) or title."""
-    norm_url = normalize_url(url)
-    key = norm_url if norm_url else re.sub(r"\s+", "", clean_text(title).lower())
-    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
-    return f"lead_{digest}"
-
-
 def parse_heat_score(raw: Any) -> int | None:
+    """将「128万 / 3.2亿 / 42 comments」等热度文本解析为整数分值。"""
     text = clean_text(raw)
     if not text:
         return None
@@ -190,6 +100,7 @@ def parse_heat_score(raw: Any) -> int | None:
 
 
 def match_keywords(text: str, keywords: list[str] | None) -> list[str]:
+    """大小写不敏感、对中文友好的关键词命中列表。"""
     if not keywords:
         return []
     haystack = clean_text(text).lower()
@@ -208,7 +119,11 @@ def fetch_url_bytes(
     max_bytes: int = 5_000_000,
     headers: dict[str, str] | None = None,
 ) -> bytes:
-    """Fetch HTTP(S) bytes with bounded retries; raises SourceUnavailable on failure."""
+    """带退避重试与字节上限的 HTTP(S) 抓取；失败抛出 SourceUnavailableError（绝不静默吞错）。
+
+    Example:
+        raw = fetch_url_bytes("https://sspai.com/feed", timeout=10.0)
+    """
     req_headers = dict(DEFAULT_HEADERS)
     if headers:
         req_headers.update(headers)
@@ -220,14 +135,14 @@ def fetch_url_bytes(
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 data = resp.read(max_bytes + 1)
                 if len(data) > max_bytes:
-                    raise SourceUnavailable(f"response exceeds {max_bytes} bytes: {url}")
+                    raise SourceUnavailableError(f"response exceeds {max_bytes} bytes: {url}")
                 return data
         except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
             last_exc = exc
             if attempt < retries:
                 time.sleep(0.5 * (attempt + 1))
 
-    raise SourceUnavailable(f"fetch failed for {url}: {last_exc}")
+    raise SourceUnavailableError(f"fetch failed for {url}: {last_exc}")
 
 
 def build_lead_card(
@@ -245,14 +160,14 @@ def build_lead_card(
     domain: str = "",
     keywords_matched: list[str] | None = None,
 ) -> dict[str, Any] | None:
-    """Build a canonical Lead Card; returns None if title is empty/placeholder."""
+    """构造标准线索卡（Lead Card）；标题为空或占位符时返回 None。"""
     clean_title = clean_text(title, max_len=240)
     if not clean_title:
         return None
     norm_url = normalize_url(url)
     clean_heat = clean_text(heat_text, max_len=64)
-    lead: dict[str, Any] = {
-        "id": fingerprint(clean_title, norm_url),
+    return {
+        "id": fingerprint(clean_title, norm_url, prefix="lead"),
         "title": clean_title,
         "url": norm_url,
         "summary": clean_text(summary, max_len=320),
@@ -271,11 +186,10 @@ def build_lead_card(
             "fetched_at": fetched_at,
         },
     }
-    return lead
 
 
 def dedupe_leads(leads: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
-    """Deterministically deduplicate leads by normalized URL and lowercase title."""
+    """按规范化 URL 与小写标题做确定性去重，返回 (去重后列表, 去重条数)。"""
     seen_urls: set[str] = set()
     seen_titles: set[str] = set()
     unique: list[dict[str, Any]] = []

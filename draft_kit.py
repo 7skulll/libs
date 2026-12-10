@@ -1,16 +1,16 @@
-"""libs/draft_kit.py — Planner（策划 / draft）领域底层零件库。
+"""libs/draft_kit.py — Planner（策划 / draft）领域标准能力库（仅依赖 libs.core）。
 
-提供：日期解析、排期幂等键、平台发布节奏与断更缺口分析、
-滞留草稿检测、空档推荐、以及七维选题加权评分工具。
+提供：日期解析、幂等排期键、平台发布节奏与断更天数统计、
+滞留草稿检测、无冲突空档推荐与七维选题加权评分。
 """
 from __future__ import annotations
 
 import hashlib
 import re
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 from typing import Any
 
-from libs.recon_kit import clean_text
+from libs.core.text import clean_text
 
 VALID_SCHEDULE_STATUSES = ("idea", "draft", "scheduled", "published", "cancelled")
 
@@ -26,7 +26,7 @@ DEFAULT_TOPIC_WEIGHTS: dict[str, float] = {
 
 
 def parse_iso_date(raw: Any) -> date | None:
-    """Parse YYYY-MM-DD or ISO-8601 datetime string into a date; returns None on failure."""
+    """解析 YYYY-MM-DD 或 ISO-8601 字符串为 date；无法解析返回 None。"""
     text = clean_text(raw)
     if not text:
         return None
@@ -40,7 +40,7 @@ def parse_iso_date(raw: Any) -> date | None:
 
 
 def schedule_key(platform: str, date_str: str, title: str) -> str:
-    """Deterministic idempotency key for a schedule entry."""
+    """基于 platform + date + title 生成确定性排期幂等键（sched_<12hex>）。"""
     norm = "|".join(
         [
             clean_text(platform).lower(),
@@ -58,7 +58,7 @@ def compute_platform_cadence(
     anchor_date: date,
     window_days: int = 14,
 ) -> list[dict[str, Any]]:
-    """Compute posting cadence, gap days, and upcoming scheduled counts per platform."""
+    """计算各平台最近发布日、断更天数、未来窗口已排期数与草稿积压数。"""
     window_end = anchor_date + timedelta(days=window_days)
     all_platforms = list(dict.fromkeys(list(platforms) + [it["platform"] for it in items if it.get("platform")]))
 
@@ -99,7 +99,7 @@ def detect_stalled_items(
     anchor_date: date,
     stale_days: int = 7,
 ) -> list[dict[str, Any]]:
-    """Find idea/draft/scheduled items whose target date is overdue beyond anchor_date."""
+    """识别滞留超过 stale_days 天或已过期的未发布排期项。"""
     stalled: list[dict[str, Any]] = []
     for it in items:
         if it.get("status") not in ("idea", "draft", "scheduled"):
@@ -130,7 +130,7 @@ def recommend_open_slots(
     window_days: int = 14,
     max_slots_per_platform: int = 3,
 ) -> list[dict[str, str]]:
-    """Suggest conflict-free open dates for each platform within [anchor_date, anchor_date + window_days]."""
+    """为各平台推荐未来窗口内无排期冲突的空档日期。"""
     occupied = {
         (it.get("platform"), it.get("date"))
         for it in items
@@ -153,7 +153,7 @@ def score_topic_seven_dims(
     scores: dict[str, float],
     weights: dict[str, float] | None = None,
 ) -> dict[str, Any]:
-    """Compute weighted 7-dimension topic score (0-100 scale) and tier S/A/B/C."""
+    """按七维权重计算选题总分（0-100）与分档（S/A/B/C）。"""
     w = dict(DEFAULT_TOPIC_WEIGHTS)
     if weights:
         w.update(weights)

@@ -4,12 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "scaffold-libs"
-version = "0.1.0"
-description = "Shared deterministic domain libraries (io_kit / recon_kit / draft_kit / review_kit) for Scaffold v1.1"
+version = "2.3.0"
+description = "Shared deterministic domain libraries (core / recon_kit / draft_kit / review_kit) for Scaffold v2.3"
 requires-python = ">=3.10"
 dependencies = [
     "jsonschema>=4.20,<5",
 ]
 
 [tool.setuptools]
-py-modules = ["io_kit", "recon_kit", "draft_kit", "review_kit"]
+py-modules = ["recon_kit", "draft_kit", "review_kit"]
+packages = ["core"]
