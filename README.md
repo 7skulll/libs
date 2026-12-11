@@ -1,7 +1,35 @@
 # Scaffold Libs（能力库索引 · v2.4）
 
+领域能力的收录、接口设计与维护约定见 [编写标准（讨论稿）](LIBS_STANDARD.md)。
+
 > 遵循 Scaffold 标准 v2.4 **按层组织依赖**：领域库仅依赖 `libs.core`，领域库之间保持独立，由项目按需组合调用。
-> 依赖准备：Python 3.10+，`pip install -e .`（仅需 `jsonschema`）。除 `write_json`（同目录 `.tmp` + `os.replace` 原子落盘）外，其余函数均为纯函数无落盘副作用。
+
+## 引入与运行
+
+使用 Python 3.10 或更新版本。独立项目可以在自己的虚拟环境中安装库。先检出项目选定的库版本或 Git 提交，再把路径替换为该检出的实际位置。
+
+```bash
+python3 -m pip install -e /path/to/libs-checkout
+```
+
+安装后可从独立项目目录验证导入和调用。可编辑安装会使用检出中的源码。
+
+```bash
+python3 -c 'from libs.draft_kit import schedule_key; print(schedule_key("zhihu", "2026-12-11", "示例"))'
+```
+
+现有 Scaffold 工作区也可以直接从源码引入。在工作区根目录将本仓库检出为 `libs/`，然后从工作区根目录运行同一条导入命令。若目录已存在，可以沿用项目记录的提交。
+
+```bash
+git clone https://github.com/7skulll/libs.git libs
+git -C libs checkout --detach '<commit-sha>'
+```
+
+将 `<commit-sha>` 替换为项目选定的提交。通过源码直接使用 `validate_json_schema()` 时，在项目的 Python 环境中安装 `jsonschema>=4.20,<5`。可编辑安装会自动安装此依赖。接口的文件读写、网络请求和子进程等行为见对应说明。
+
+## 公开能力索引
+
+下列模块与函数是库提供的公开调用入口。参数、返回值和副作用以对应接口文档为准。
 
 ---
 

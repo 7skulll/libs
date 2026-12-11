@@ -12,5 +12,7 @@ dependencies = [
 ]
 
 [tool.setuptools]
-py-modules = ["recon_kit", "draft_kit", "review_kit"]
-packages = ["core"]
+packages = ["libs", "libs.core"]
+
+[tool.setuptools.package-dir]
+libs = "."
