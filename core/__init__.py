@@ -12,6 +12,7 @@ from libs.core.io import (
     run_scaffold_checks,
     validate_json_schema,
     write_json,
+    write_text,
 )
 from libs.core.text import (
     BOILERPLATE_TEXTS,
@@ -32,6 +33,7 @@ __all__ = [
     "BudgetExceededError",
     "read_json",
     "write_json",
+    "write_text",
     "validate_json_schema",
     "make_envelope",
     "run_scaffold_checks",

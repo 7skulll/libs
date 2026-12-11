@@ -35,9 +35,14 @@ def write_json(path: pathlib.Path | str, data: Any) -> pathlib.Path:
     Example:
         write_json("out/items.json", {"items": []})
     """
+    text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    return write_text(path, text)
+
+
+def write_text(path: pathlib.Path | str, text: str) -> pathlib.Path:
+    """原子写入 UTF-8 文本，按调用方传入的文本保留结尾换行。"""
     p = pathlib.Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=f".{p.name}.", suffix=".tmp", dir=str(p.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
