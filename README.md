@@ -1,8 +1,8 @@
-# Scaffold Libs（能力库索引 · v2.4）
+# Scaffold Libs（能力库索引）
 
 领域能力的收录、接口设计与维护约定见 [编写标准（讨论稿）](LIBS_STANDARD.md)。
 
-> 遵循 Scaffold 标准 v2.4 **按层组织依赖**：领域库仅依赖 `libs.core`，领域库之间保持独立，由项目按需组合调用。
+遵循 [Scaffold 标准 v2.5](https://github.com/7skulll/Scaffolds/blob/main/scaffold_v2_5.md)。领域库之间保持独立，共用能力放在 `libs.core`，由项目按需调用。发行包 `scaffold-libs` 的版本由本仓库独立管理。
 
 ## 引入与运行
 

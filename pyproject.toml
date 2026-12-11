@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "scaffold-libs"
 version = "2.3.0"
-description = "Shared deterministic domain libraries (core / recon_kit / draft_kit / review_kit) for Scaffold v2.3"
+description = "Reusable domain libraries for Scaffold projects"
 requires-python = ">=3.10"
 dependencies = [
     "jsonschema>=4.20,<5",

@@ -1,6 +1,6 @@
 # Scaffold 领域能力库编写标准
 
-> 讨论稿。面向维护领域库的人，以及需要判断一段代码是否值得沉淀的 Agent。
+> 讨论稿。配合 [Scaffold 标准 v2.5](https://github.com/7skulll/Scaffolds/blob/main/scaffold_v2_5.md) 使用，面向领域库维护者和需要引入或沉淀能力的 Agent。
 
 ## 1. 能力库的职责
 
