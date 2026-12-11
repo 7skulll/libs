@@ -37,9 +37,12 @@ git -C libs checkout --detach '<commit-sha>'
 - `errors`: `InputInvalidError`, `SourceUnavailableError`, `ContractViolationError`, `BudgetExceededError`
 - `io.read_json(path) -> Any` — 读取 UTF-8 JSON，失败抛 `InputInvalidError`
 - `io.write_json(path, data) -> Path` — 原子落盘（`.tmp` + `fsync` + `os.replace`）
+- `io.append_jsonl(path, record) -> Path` / `io.read_jsonl(path) -> list[dict]` — 只追加结构化 JSONL 事件流读写
 - `io.validate_json_schema(data, schema, error_cls=InputInvalidError) -> None` — Draft 2020-12 校验
 - `io.make_envelope(status, artifacts, evidence, error=None) -> dict` — 构造标准结果包
 - `io.run_scaffold_checks(checks_dir, skip_idempotent=True) -> list[dict]` — 执行可选 `checks/c*.py`
+- `cache.cache_key(namespace, payload) -> str` / `cache.ContentCache(root, max_total_bytes=None)` — 确定性内容寻址产物缓存（原子写入 + LRU 容量淘汰）
+- `budget.BudgetLedger(limit_usd=None, approval_threshold_usd=None, log_path=None)` — 外部调用预算三段式账本（`reserve` / `reconcile` / `release`，超额抛 `BudgetExceededError`）
 - `text.clean_text(raw, max_len=None) -> str` — 剥离 CDATA/HTML/占位符/模板废话
 - `text.parse_as_of(as_of) -> datetime` / `text.format_utc(dt) -> str` — UTC 锚点时钟
 - `text.normalize_url(url) -> str` / `text.canonical_link_key(url) -> str` / `text.host_identity(url) -> str` — URL 规范化、原稿级出处键（合并 www/m/amp 与 http/https）及发布机构/平台标识推导
@@ -107,6 +110,20 @@ git -C libs checkout --detach '<commit-sha>'
 - `authorize_credential_use(credential_ref, target_url, broker_policy, *, method="GET") -> dict` — Credential Broker 域名/方法/路径前缀鉴权
 - `build_sandbox_profile(*, workspace_root, writable_paths=None, read_only_paths=None, denied_paths=None, allowed_domains=None, allow_network=False) -> dict` — 生成标准化沙箱隔离策略 JSON
 - `build_audit_event(*, action, decision, actor, tool_name="", reason="", timestamp=None, metadata=None) -> dict` — 构造自动脱敏的 UTC 安全审计事件
+
+---
+
+## `libs.media_kit`（音视频剪辑与质检能力）
+- `parse_fraction / timebase_to_fraction / seconds_to_ts / ts_to_seconds / frames_to_ts / ts_to_frames / duration_frames_from_ts / frames_to_tc / parse_time_to_seconds / parse_time_range` — 分数精度时间基与时间码换算（无外部依赖）
+- `MEDIA_PROFILES` / `get_media_profile(name) -> dict` / `build_export_ffmpeg_args(profile, *, fps=None, target_lufs=None, ...) -> list[str]` — 平台交付画幅与兼容编码预设（统一 `yuv420p`、偶数宽高、可选 `loudnorm`）
+- `file_fingerprint(file_path) -> str` / `probe_media(file_path, *, count_frames=False, timeout_seconds=30.0) -> dict` / `probe_audio(file_path, *, timeout_seconds=30.0) -> dict` — 内容指纹、`ffprobe` 媒体探测与缺失/空文件诊断（依赖系统 `ffprobe`）
+- `plan_sample_timestamps(duration_sec, *, scenes=None, step_sec=2.0, max_frames=24) -> list[float]` / `extract_frame(file_path, sec, output_path, *, width=360, accurate=False) -> Path` — 确定性抽帧规划与原子单帧抽取（依赖系统 `ffmpeg`）
+- `detect_scenes(file_path, *, threshold=0.30, min_scene_sec=0.4) -> list[dict]` / `detect_silences(file_path, *, noise_db=-50.0, min_duration_sec=1.5) -> dict` / `detect_black_frames(file_path, *, min_duration_sec=1.5) -> list[dict]` — 镜头切点、静音/音量与黑场检测（依赖系统 `ffmpeg`）
+- `measure_loudness(file_path) -> dict` / `verify_video_output(file_path, *, expected_width=None, expected_height=None, expected_pix_fmt="yuv420p", ...) -> dict` — EBU R128 响度（LUFS / LRA / dBTP）测量与成片规格回读（依赖系统 `ffmpeg` / `ffprobe`）
+- `trim_media(input_path, output_path, *, start_sec, end_sec, reencode=True, profile=None, target_lufs=None) -> Path` / `normalize_audio_loudness(input_path, output_path, *, target_lufs=-14.0) -> Path` — 无状态精确裁剪与响度归一化导出（原子落盘，依赖系统 `ffmpeg`）
+- `synthesize_pulse_wav(output_path, *, bpm=120.0, duration_sec=6.0) -> dict` / `detect_beats(file_path) -> dict` / `find_high_energy_offset(file_path, window_sec) -> dict` / `compute_beat_alignment(beat_time_sec, target_cut_frames, *, fps=24) -> dict` — 离线脉冲音轨生成、拍点检测、高能起播偏移与帧级卡点对齐
+- `format_srt_timestamp / parse_srt_timestamp / merge_subtitle_cues / generate_srt / write_srt` — 字幕时间轴防重叠归整与 SRT 原子读写
+- `validate_timeline_cuts / score_slideshow_risk / check_shot_variation` — 渲染前静态规则校验（区间合法性、幻灯片风险评分、连续镜头单调性检查）
 
 ---
 
@@ -266,4 +283,36 @@ authority = evaluate_authority([
     {"id": 2, "url": "https://www.bbc.com/news/ai-1", "authority_tier": "mainstream", "source_name": "BBC"},
 ])
 write_json("out/hotspot_verdict.json", {"board": board, "velocity": velocity, "resonance": resonance["a"], "heat": heat, "authority": authority})
+```
+
+### 7. 音视频制作：剪辑前静态校验 → 卡点对齐 → 字幕归整与 SRT 落盘
+```python
+from libs.media_kit import (
+    check_shot_variation,
+    compute_beat_alignment,
+    get_media_profile,
+    merge_subtitle_cues,
+    score_slideshow_risk,
+    validate_timeline_cuts,
+    write_srt,
+)
+
+cuts = [
+    {"source": "clip_a.mp4", "in_sec": 0.0, "out_sec": 2.0, "media_type": "video", "shot_type": "wide"},
+    {"source": "clip_b.mp4", "in_sec": 1.0, "out_sec": 3.5, "media_type": "video", "shot_type": "closeup"},
+]
+check = validate_timeline_cuts(cuts)
+risk = score_slideshow_risk(cuts)
+variation = check_shot_variation(cuts)
+align = compute_beat_alignment(beat_time_sec=4.0, target_cut_frames=48, fps=24)
+profile = get_media_profile("vertical_1080p")
+
+cues = merge_subtitle_cues(
+    [
+        {"start_sec": 0.2, "end_sec": 2.3, "text": "第一句台词"},
+        {"start_sec": 2.0, "end_sec": 4.2, "text": "第二句台词"},
+    ],
+    total_duration_sec=check["total_duration_sec"],
+)
+write_srt(cues, "out/captions.srt")
 ```

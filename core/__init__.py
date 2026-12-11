@@ -1,4 +1,6 @@
-"""libs/core — Scaffold v2.3 公共底座（统一异常、原子读写、通用文本/时间工具）。"""
+"""libs/core — Scaffold 公共底座（统一异常、原子读写、内容缓存、预算账本、通用文本/时间工具）。"""
+from libs.core.budget import BudgetLedger
+from libs.core.cache import ContentCache, cache_key
 from libs.core.errors import (
     BudgetExceededError,
     ContractViolationError,
@@ -7,8 +9,10 @@ from libs.core.errors import (
     SourceUnavailableError,
 )
 from libs.core.io import (
+    append_jsonl,
     make_envelope,
     read_json,
+    read_jsonl,
     run_scaffold_checks,
     validate_json_schema,
     write_json,
@@ -34,9 +38,14 @@ __all__ = [
     "BudgetExceededError",
     "read_json",
     "write_json",
+    "append_jsonl",
+    "read_jsonl",
     "validate_json_schema",
     "make_envelope",
     "run_scaffold_checks",
+    "cache_key",
+    "ContentCache",
+    "BudgetLedger",
     "PLACEHOLDERS",
     "BOILERPLATE_TEXTS",
     "is_placeholder",
