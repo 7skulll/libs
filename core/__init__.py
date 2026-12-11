@@ -16,9 +16,11 @@ from libs.core.io import (
 from libs.core.text import (
     BOILERPLATE_TEXTS,
     PLACEHOLDERS,
+    canonical_link_key,
     clean_text,
     fingerprint,
     format_utc,
+    host_identity,
     is_placeholder,
     normalize_url,
     parse_as_of,
@@ -42,5 +44,7 @@ __all__ = [
     "parse_as_of",
     "format_utc",
     "normalize_url",
+    "canonical_link_key",
+    "host_identity",
     "fingerprint",
 ]

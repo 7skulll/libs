@@ -42,7 +42,8 @@ git -C libs checkout --detach '<commit-sha>'
 - `io.run_scaffold_checks(checks_dir, skip_idempotent=True) -> list[dict]` — 执行可选 `checks/c*.py`
 - `text.clean_text(raw, max_len=None) -> str` — 剥离 CDATA/HTML/占位符/模板废话
 - `text.parse_as_of(as_of) -> datetime` / `text.format_utc(dt) -> str` — UTC 锚点时钟
-- `text.normalize_url(url) -> str` / `text.fingerprint(title, url="", prefix="lead") -> str`
+- `text.normalize_url(url) -> str` / `text.canonical_link_key(url) -> str` / `text.host_identity(url) -> str` — URL 规范化、原稿级出处键（合并 www/m/amp 与 http/https）及发布机构/平台标识推导
+- `text.fingerprint(title, url="", prefix="lead") -> str` — 基于规范化 URL（优先）或标题的确定性 12 位指纹 ID
 
 ---
 
@@ -50,6 +51,12 @@ git -C libs checkout --detach '<commit-sha>'
 - `fetch_url_bytes(url, timeout=12.0, retries=2, max_bytes=5_000_000, headers=None) -> bytes` — 退避重试抓包，失败抛 `SourceUnavailableError`
 - `parse_datetime(raw, anchor=None) -> datetime | None` — RFC 2822 / ISO-8601 / 中文相对时间转 UTC
 - `parse_heat_score(raw) -> int | None` — 解析「128万 / 3.2亿 / 42 comments」
+- `parse_feed_xml(xml_text, *, publisher_domain=None, max_title_len=240, max_summary_len=360) -> list[dict]` — 解析 RSS 2.0 / Atom / RDF，识别 WAF HTML 页并按可选 `publisher_domain` 过滤中转源混入稿件
+- `hotboard_item_key(url, title) -> str` / `parse_hotboard_payload(payload, *, max_title_len=240, max_summary_len=360) -> list[dict]` — 统一解析 DailyHotApi / NewsNow / 常见嵌套热榜 JSON，区分业务错误、结构异常、合法空榜与缺失热度（`None`）
+- `platform_key(entry_url, platform="") -> str` / `tokenize_title(title, *, extra_stop_tokens=None) -> set[str]` — 平台标识推导与中英文标题词元切分
+- `compute_rank_velocity(history, *, now, window_minutes=30, new_entry_score=30.0, points_per_rank=5.0, max_score=100.0) -> dict` — 基于窗口内排名快照序列计算爬坡分
+- `compute_cross_platform_resonance(items, *, points_per_extra_platform=40.0, max_score=100.0) -> dict` / `combined_heat_score(velocity_score, resonance_score, *, velocity_weight=0.6, resonance_weight=0.4) -> float` — 按独立平台去重的跨平台共振与综合热度分
+- `resolve_publications(records, *, tier_strength=None, default_tier="aggregator") -> list[dict]` / `evaluate_authority(records, *, min_official=1, min_mainstream=2, tier_strength=None, default_tier="aggregator") -> dict` — 原稿链接/显式转载合并、按发布机构去重与多源权威佐证核验
 - `match_keywords(text, keywords) -> list[str]` — 中英文关键词命中列表
 - `build_lead_card(*, title, url, source_name, source_key, source_ref, fetched_at, ...) -> dict | None` — 构造标准线索卡
 - `dedupe_leads(leads) -> tuple[list[dict], int]` — URL + 标题确定性去重
@@ -224,4 +231,39 @@ event = build_audit_event(
     tool_name="http_post", reason="; ".join(decision["reasons"]), timestamp="2026-12-11T03:00:00Z",
 )
 write_json("out/guard_audit.json", {"decision": decision, "broker": broker, "event": event})
+```
+
+### 6. 热点趋势与权威核验：热榜解析 → 爬坡与跨平台共振 → 原稿归并核验
+```python
+from libs.core import parse_as_of, write_json
+from libs.recon_kit import (
+    combined_heat_score,
+    compute_cross_platform_resonance,
+    compute_rank_velocity,
+    evaluate_authority,
+    parse_hotboard_payload,
+)
+
+now = parse_as_of("2026-12-11T04:00:00Z")
+board = parse_hotboard_payload({
+    "code": 200,
+    "data": [
+        {"title": "国产大模型开源推理框架发布", "url": "https://m.36kr.com/p/101?utm_source=app", "hot": "18.5万"},
+    ],
+})
+velocity = compute_rank_velocity(
+    [("2026-12-11T03:40:00Z", 12), ("2026-12-11T03:55:00Z", 2)],
+    now=now,
+    window_minutes=30,
+)
+resonance = compute_cross_platform_resonance([
+    {"id": "a", "title": "国产大模型开源推理框架发布", "platform": "36kr.com", "source_name": "36氪"},
+    {"id": "b", "title": "国产大模型开源推理框架正式开源", "platform": "zhihu.com", "source_name": "知乎"},
+])
+heat = combined_heat_score(velocity["score"], resonance["a"]["score"])
+authority = evaluate_authority([
+    {"id": 1, "url": "https://www.reuters.com/tech/ai-1", "authority_tier": "mainstream", "source_name": "Reuters"},
+    {"id": 2, "url": "https://www.bbc.com/news/ai-1", "authority_tier": "mainstream", "source_name": "BBC"},
+])
+write_json("out/hotspot_verdict.json", {"board": board, "velocity": velocity, "resonance": resonance["a"], "heat": heat, "authority": authority})
 ```
