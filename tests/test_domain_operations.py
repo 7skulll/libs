@@ -39,6 +39,16 @@ class FeedTests(unittest.TestCase):
         self.assertEqual(item["url"], "https://example.com/blog/posts/2026/1")
         self.assertIsNone(item["published_at"])
 
+    def test_optional_metadata_preserves_summary_and_comment_count(self):
+        raw = b"""<rss xmlns:slash="http://purl.org/rss/1.0/modules/slash/"><channel>
+          <item><title>Post</title><description><![CDATA[<p>Feed summary</p>]]></description>
+            <slash:comments>42</slash:comments></item>
+        </channel></rss>"""
+        item, = parse_feed(raw, self.source, include_metadata=True)
+        self.assertEqual(item["summary"], "Feed summary")
+        self.assertEqual(item["heat_text"], "42 comments")
+        self.assertNotIn("summary", parse_feed(raw, self.source)[0])
+
     def test_rdf_reads_dublin_core_date_and_identifier(self):
         raw = b"""<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
           xmlns="http://purl.org/rss/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/">

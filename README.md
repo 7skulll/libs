@@ -48,7 +48,7 @@ git -C libs checkout --detach '<commit-sha>'
 
 ## `libs.recon_kit`（侦察能力）
 - `fetch_url_bytes(url, timeout=12.0, retries=2, max_bytes=5_000_000, headers=None) -> bytes` — 退避重试抓包，失败抛 `SourceUnavailableError`
-- `parse_feed(raw, source_url, *, limit=500)` — 解析 RSS 2.0、RSS 1.0/RDF 和 Atom 的 XML 字节。用绝对 HTTP(S) 源地址解析相对链接，按原顺序返回含 `id`、`title`、`url` 和 UTC `published_at` 的记录。缺少有效链接时返回空字符串，缺少源 ID 或带时区的发布日期时相应字段为 `None`。无效 XML 抛 `InputInvalidError`，超过 2 MiB 或结构上限抛 `BudgetExceededError`。不访问网络、不读取时钟。
+- `parse_feed(raw, source_url, *, limit=500, include_metadata=False)` — 解析 RSS 2.0、RSS 1.0/RDF 和 Atom 的 XML 字节。用绝对 HTTP(S) 源地址解析相对链接，按原顺序返回含 `id`、`title`、`url` 和 UTC `published_at` 的记录。缺少有效链接时返回空字符串，缺少源 ID 或带时区的发布日期时相应字段为 `None`。打开 `include_metadata` 后另返回纯文本 `summary` 和 `heat_text`，缺失值为空字符串。无效 XML 抛 `InputInvalidError`，超过 2 MiB 或结构上限抛 `BudgetExceededError`。不访问网络、不读取时钟。
 - `parse_datetime(raw, anchor=None) -> datetime | None` — RFC 2822 / ISO-8601 / 中文相对时间转 UTC
 - `parse_heat_score(raw) -> int | None` — 解析「128万 / 3.2亿 / 42 comments」
 - `match_keywords(text, keywords) -> list[str]` — 中英文关键词命中列表

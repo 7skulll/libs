@@ -32,14 +32,21 @@ _ATOM = "{http://www.w3.org/2005/Atom}"
 _RSS1 = "{http://purl.org/rss/1.0/}"
 _RDF = "{http://www.w3.org/1999/02/22-rdf-syntax-ns#}"
 _DC = "{http://purl.org/dc/elements/1.1/}"
+_RSS_CONTENT = "{http://purl.org/rss/1.0/modules/content/}"
+_RSS_SLASH = "{http://purl.org/rss/1.0/modules/slash/}"
 _XML_BASE = "{http://www.w3.org/XML/1998/namespace}base"
 
 
-class _FeedItem(TypedDict):
+class _FeedFields(TypedDict):
     id: str | None
     title: str
     url: str
     published_at: str | None
+
+
+class _FeedItem(_FeedFields, total=False):
+    summary: str
+    heat_text: str
 
 
 def _feed_text(node: ET.Element | None) -> str:
@@ -76,12 +83,16 @@ def _feed_date(value: str) -> str | None:
 
 
 # Adapted from Easel's easel/trends/rss.py. See NOTICE.
-def parse_feed(raw: bytes, source_url: str, *, limit: int = 500) -> list[_FeedItem]:
+def parse_feed(
+    raw: bytes, source_url: str, *, limit: int = 500, include_metadata: bool = False
+) -> list[_FeedItem]:
     """解析 RSS 2.0、RSS 1.0/RDF 或 Atom 的 XML 字节，不请求网络或读取时钟。
 
     用绝对 HTTP(S) source_url 和 xml:base 解析相对链接。按文档顺序
     返回最多 limit 条有标题的记录，不去重。无有效链接时 url 为空字符串，
     无源 ID 或无带时区的发布时间时相应字段为 None。时间统一为 UTC。
+    include_metadata=True 时额外返回纯文本 summary 和 heat_text，
+    源内容缺失时返回空字符串。
     limit 必须在 0–500 之间。无效输入抛 InputInvalidError，超出大小
     或结构上限抛 BudgetExceededError。
     """
@@ -146,12 +157,25 @@ def parse_feed(raw: bytes, source_url: str, *, limit: int = 500) -> list[_FeedIt
             if not link and guid is not None and guid.get("isPermaLink", "true").lower() != "false":
                 link = _feed_url("", identifier)
             date_text = _feed_text(entry.find("pubDate")) or _feed_text(entry.find(_DC + "date"))
-        items.append({
+        item: _FeedItem = {
             "id": identifier or None,
             "title": title,
             "url": link,
             "published_at": _feed_date(date_text),
-        })
+        }
+        if include_metadata:
+            if prefix == _ATOM:
+                summary = _feed_text(entry.find(_ATOM + "summary")) or _feed_text(
+                    entry.find(_ATOM + "content")
+                )
+            else:
+                summary = _feed_text(entry.find(_RSS_CONTENT + "encoded")) or _feed_text(
+                    entry.find(prefix + "description")
+                )
+            comments = _feed_text(entry.find(_RSS_SLASH + "comments"))
+            item["summary"] = clean_text(summary, max_len=320)
+            item["heat_text"] = f"{comments} comments" if comments else ""
+        items.append(item)
     return items
 
 
