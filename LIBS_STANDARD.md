@@ -1,6 +1,6 @@
 # Scaffold 领域能力库编写标准
 
-> 讨论稿。配合 [Scaffold 标准 v2.5](https://github.com/7skulll/Scaffolds/blob/main/scaffold_v2_5.md) 使用，面向领域库维护者和需要引入或沉淀能力的 Agent。
+> 讨论稿。配合 [Scaffold 标准 v2.6](https://github.com/7skulll/Scaffolds/blob/main/scaffold_v2_6.md) 使用，面向领域库维护者和需要引入或沉淀能力的 Agent。
 
 ## 1. 能力库的职责
 
@@ -63,34 +63,11 @@
 - **用调用方能处理的方式报告失败。** 复用 `libs/core` 的异常类型。需要区分缺失数据、有效空集和计算失败时，让接口明确表达差异。错误信息尽量带字段、路径或操作阶段。
 - **领域库保持独立。** 公共能力放在 `libs/core/`。一个项目需要多个领域时，由项目组织调用。外部依赖由使用它的库声明，用法示例写明如何准备。
 
-## 7. 使用示例与库级验证
+## 7. 任务索引、领域说明与库级验证
 
-把公开能力登记到 [能力索引](README.md)，给出最小调用示例。对经常一起用的接口，再展示一次实际的数据交接。下面将 `build_lead_card()` 返回的线索卡直接交给 `dedupe_leads()`。示例使用固定输入，可以在本地运行。
-
-```python
-from libs.recon_kit import build_lead_card, dedupe_leads
-
-raw_items = [
-    ("剪辑工具更新", "https://example.com/clip?utm_source=rss"),
-    ("剪辑工具新增导出预设", "https://example.com/clip?utm_source=share"),
-]
-leads = []
-for title, url in raw_items:
-    lead = build_lead_card(
-        title=title,
-        url=url,
-        source_name="示例源",
-        source_key="demo",
-        source_ref="https://example.com/feed",
-        fetched_at="2026-12-11T03:00:00Z",
-    )
-    if lead is not None:
-        leads.append(lead)
-
-unique, removed = dedupe_leads(leads)
-assert len(unique) == 1 and removed == 1
-assert unique[0]["url"] == "https://example.com/clip"
-```
+- **总索引负责查找。** 在 [按任务查找](README.md#按任务查找) 登记项目常用的任务词、代表性的公开导入路径、一句话适用场景和详情链接。近义任务词可以放在同一条。多个接口共同完成一个任务时，可以把它们归到同一条任务入口。
+- **领域说明负责选择和使用。** 每个领域在 `docs/<领域>.md` 维护完整的公开接口清单、选型依据、输入输出、关键边界和可运行示例。按任务找到的章节应能指向该任务所需的接口。副作用与外部依赖放在对应能力旁。各领域入口见 [公开能力索引](README.md#公开能力索引)。
+- **随能力变更同步维护。** 新增或调整公开能力时，检查任务词、导入路径、链接和说明是否仍对得上。新增示例优先用固定输入。多个接口常一起用时，展示一次真实的数据交接，例如 [构建线索卡后去重](docs/recon.md#线索去重)，并验证示例与当前实现一致。
 
 按接口实际承诺选择验证用例。例如日期窗口边界、空输入和已有排期冲突适合本地回放。网络和外部工具可以用固定样例或替代依赖验证失败行为。库级验证针对公开接口和可预期的副作用，项目交付用例由项目根据需求设计。
 
