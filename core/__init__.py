@@ -1,15 +1,13 @@
-"""libs/core — Scaffold v2.3 公共底座（统一异常、原子读写、通用文本/时间工具）。"""
+"""公共错误、原子读写、Schema 校验及文本与时间工具。"""
 from libs.core.errors import (
     BudgetExceededError,
     ContractViolationError,
     InputInvalidError,
-    ScaffoldError,
+    LibraryError,
     SourceUnavailableError,
 )
 from libs.core.io import (
-    make_envelope,
     read_json,
-    run_scaffold_checks,
     validate_json_schema,
     write_json,
     write_text,
@@ -26,7 +24,7 @@ from libs.core.text import (
 )
 
 __all__ = [
-    "ScaffoldError",
+    "LibraryError",
     "InputInvalidError",
     "SourceUnavailableError",
     "ContractViolationError",
@@ -35,8 +33,6 @@ __all__ = [
     "write_json",
     "write_text",
     "validate_json_schema",
-    "make_envelope",
-    "run_scaffold_checks",
     "PLACEHOLDERS",
     "BOILERPLATE_TEXTS",
     "is_placeholder",

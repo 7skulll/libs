@@ -1,8 +1,8 @@
-# Scaffold Libs（能力库索引）
+# Libs（能力库索引）
 
 领域能力的收录、接口设计与维护约定见 [编写标准（讨论稿）](LIBS_STANDARD.md)。
 
-遵循 [Scaffold 标准 v2.5](https://github.com/7skulll/Scaffolds/blob/main/scaffold_v2_5.md)。领域库之间保持独立，共用能力放在 `libs.core`，由项目按需调用。发行包 `scaffold-libs` 的版本由本仓库独立管理。
+为 Python 项目和编码 Agent 提供可直接调用的领域能力。查找接口时，从下方能力索引进入对应领域，再看调用示例。领域库之间保持独立，共用能力放在 `libs.core`。发行包名为 `7skulll-libs`，导入路径为 `libs.*`。
 
 ## 引入与运行
 
@@ -18,14 +18,14 @@ python3 -m pip install -e /path/to/libs-checkout
 python3 -c 'from libs.draft_kit import schedule_key; print(schedule_key("zhihu", "2026-12-11", "示例"))'
 ```
 
-现有 Scaffold 工作区也可以直接从源码引入。在工作区根目录将本仓库检出为 `libs/`，然后从工作区根目录运行同一条导入命令。若目录已存在，可以沿用项目记录的提交。
+项目也可以直接使用源码。在项目根目录将本仓库检出为 `libs/`，然后从项目根目录运行同一条导入命令。若目录已存在，可以沿用项目记录的提交。
 
 ```bash
 git clone https://github.com/7skulll/libs.git libs
 git -C libs checkout --detach '<commit-sha>'
 ```
 
-将 `<commit-sha>` 替换为项目选定的提交。通过源码直接使用 `validate_json_schema()` 时，在项目的 Python 环境中安装 `jsonschema>=4.20,<5`。可编辑安装会自动安装此依赖。接口的文件读写、网络请求和子进程等行为见对应说明。
+将 `<commit-sha>` 替换为项目选定的提交。通过源码直接使用 `validate_json_schema()` 时，在项目的 Python 环境中安装 `jsonschema>=4.20,<5`。可编辑安装会自动安装此依赖。接口的文件读写或网络请求等行为见对应说明。
 
 ## 公开能力索引
 
@@ -34,13 +34,11 @@ git -C libs checkout --detach '<commit-sha>'
 ---
 
 ## `libs.core`（公共底座）
-- `errors`: `InputInvalidError`, `SourceUnavailableError`, `ContractViolationError`, `BudgetExceededError`
+- `errors` 提供基类 `LibraryError` 和具体异常 `InputInvalidError`、`SourceUnavailableError`、`ContractViolationError`、`BudgetExceededError`。
 - `io.read_json(path) -> Any` — 读取 UTF-8 JSON，失败抛 `InputInvalidError`
 - `io.write_json(path, data) -> Path` — 原子落盘（`.tmp` + `fsync` + `os.replace`）
 - `io.write_text(path, text) -> Path` — 同样机制原子写入 UTF-8 文本
 - `io.validate_json_schema(data, schema, error_cls=InputInvalidError) -> None` — Draft 2020-12 校验
-- `io.make_envelope(status, artifacts, evidence, error=None) -> dict` — 构造标准结果包
-- `io.run_scaffold_checks(checks_dir, skip_idempotent=True) -> list[dict]` — 执行可选 `checks/c*.py`
 - `text.clean_text(raw, max_len=None) -> str` — 剥离 CDATA/HTML/占位符/模板废话
 - `text.parse_as_of(as_of) -> datetime` / `text.format_utc(dt) -> str` — UTC 锚点时钟
 - `text.normalize_url(url) -> str` / `text.fingerprint(title, url="", prefix="lead") -> str`
