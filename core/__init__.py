@@ -1,21 +1,21 @@
-"""libs/core — Scaffold 公共底座（统一异常、原子读写、内容缓存、预算账本、通用文本/时间工具）。"""
+"""公共错误、读写、缓存、预算及文本与时间工具。"""
+
 from libs.core.budget import BudgetLedger
 from libs.core.cache import ContentCache, cache_key
 from libs.core.errors import (
     BudgetExceededError,
     ContractViolationError,
     InputInvalidError,
-    ScaffoldError,
+    LibraryError,
     SourceUnavailableError,
 )
 from libs.core.io import (
     append_jsonl,
-    make_envelope,
     read_json,
     read_jsonl,
-    run_scaffold_checks,
     validate_json_schema,
     write_json,
+    write_text,
 )
 from libs.core.text import (
     BOILERPLATE_TEXTS,
@@ -31,18 +31,17 @@ from libs.core.text import (
 )
 
 __all__ = [
-    "ScaffoldError",
+    "LibraryError",
     "InputInvalidError",
     "SourceUnavailableError",
     "ContractViolationError",
     "BudgetExceededError",
     "read_json",
     "write_json",
+    "write_text",
     "append_jsonl",
     "read_jsonl",
     "validate_json_schema",
-    "make_envelope",
-    "run_scaffold_checks",
     "cache_key",
     "ContentCache",
     "BudgetLedger",

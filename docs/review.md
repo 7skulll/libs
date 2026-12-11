@@ -12,7 +12,7 @@
 
 计算互动分后，把有效分写入记录的 `_score` 再分组。指标全部缺失的记录会得到 `None`。分组返回 Top、普通组和阈值。
 
-相关入口为 `engagement_score`、`split_top_group`。
+相关入口为 `engagement_rate`、`engagement_score`、`split_top_group`。
 
 ## 维度对比与画像
 
@@ -24,8 +24,9 @@
 
 - `safe_div / mean / median / coverage / pct_change` — 缺失值安全统计原语（除 0 返回 `None`）
 - `engagement_score(record, weights=None) -> float | None` — 加权互动综合分
-- `split_top_group(scored_records, top_ratio=0.2) -> tuple[list, list, float]` — Top N% 爆款分组
-- `dimension_lift_table(scored_records, dimensions, top_ids, min_group_size=2) -> list[dict]` — 多维 Lift 归因表
+- `engagement_rate(interactions, denominator, *, as_percent=False) -> float | None` — 使用调用方传入的基数计算互动率，输入缺失、非有限、负数或零分母时返回 `None`
+- `split_top_group(scored_records, top_ratio=0.2, *, rounding="ceil", preserve_input_ties=False) -> tuple[list, list, float]` — Top N% 分组，`rounding="nearest"` 使用 Python `round`，`preserve_input_ties=True` 保留同分项输入顺序
+- `dimension_lift_table(scored_records, dimensions, top_ids, min_group_size=2) -> list[dict]` — 多维 Lift 归因表，同一条记录中的重复标签只计一次
 - `extract_profile_deltas(lift_rows, source_ref, fetched_at, reinforce_lift=1.25, avoid_lift=0.75) -> list[dict]` — 画像增量候选
 - `clean_numbers(values) -> list[float]` — 过滤缺失值、布尔值和 NaN，返回浮点数列表。
 

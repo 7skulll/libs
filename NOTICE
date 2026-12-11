@@ -1,0 +1,6 @@
+The RSS/Atom parser in recon_kit.py is adapted from easel/trends/rss.py
+in ZJU-REAL/Easel (https://github.com/ZJU-REAL/Easel), licensed under the
+Apache License, Version 2.0. See LICENSE-EASEL for the license text.
+
+The adaptation changes the output contract, configuration and error types
+for independent use as a Python library.

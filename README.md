@@ -1,8 +1,8 @@
-# Scaffold Libs（能力库索引）
+# Libs（能力库索引）
 
 领域能力的收录、接口设计与维护约定见 [编写标准（讨论稿）](LIBS_STANDARD.md)。
 
-遵循 [Scaffold 标准 v2.6](https://github.com/7skulll/Scaffolds/blob/main/scaffold_v2_6.md)。领域库之间保持独立，共用能力放在 `libs.core`，由项目按需调用。发行包 `scaffold-libs` 的版本由本仓库独立管理。
+为 Python 项目和编码 Agent 提供可直接调用的领域能力。领域库共用 `libs.core`，由项目按需调用。发行包名为 `7skulll-libs`，导入路径为 `libs.*`。
 
 ## 按任务查找
 
@@ -12,12 +12,11 @@
 
 | 任务词 | 公开入口 | 适用场景 | 领域说明 |
 |---|---|---|---|
-| 读写 JSON、原子落盘、追加 JSONL | `libs.core.read_json`、`libs.core.write_json` | 读取或原子写入 JSON，追加和读取 JSONL | [结构化读写](docs/core.md#结构化读写) |
+| 读写 JSON、原子写文本、追加 JSONL | `libs.core.read_json`、`libs.core.write_json`、`libs.core.write_text` | 读取 JSON，原子写入 JSON 或文本，追加和读取 JSONL | [结构化读写](docs/core.md#结构化读写) |
 | 校验 Schema、错误类型 | `libs.core.validate_json_schema`、`libs.core.InputInvalidError` | 校验数据结构并定位字段错误 | [结构校验与异常](docs/core.md#结构校验与异常) |
 | 清理标题、解析 UTC 时间、移除追踪参数、链接指纹 | `libs.core.clean_text`、`libs.core.parse_as_of` | 清洗文本、对齐时间锚点、规范化链接和生成指纹 | [文本时间与链接](docs/core.md#文本时间与链接) |
 | 复用中间产物、缓存键、容量淘汰 | `libs.core.cache_key`、`libs.core.ContentCache` | 按确定性键保存、查找和淘汰中间产物 | [内容缓存](docs/core.md#内容缓存) |
 | 预留调用费用、结算用量、释放预算 | `libs.core.BudgetLedger`、`libs.core.BudgetExceededError` | 跟踪调用费用的预留、结算与取消 | [预算账本](docs/core.md#预算账本) |
-| 汇总工作台检查、结果包 | `libs.core.make_envelope`、`libs.core.run_scaffold_checks` | 汇总已有工作台结果与检查 | [工作台辅助](docs/core.md#工作台辅助) |
 
 ### 资讯侦察
 
@@ -26,17 +25,19 @@
 | 查重复新闻、线索去重、同链接、同标题 | `libs.recon_kit.dedupe_leads` | 清理采集列表中链接或标题重复的线索 | [线索去重](docs/recon.md#线索去重) |
 | 找原稿、转载归并、独立出处 | `libs.recon_kit.resolve_publications` | 依据原稿链接或转载关系归并记录，按发布机构汇总出处 | [原稿归并](docs/recon.md#原稿归并) |
 | 采集资讯、RSS、Atom、读取 Feed | `libs.recon_kit.fetch_url_bytes`、`libs.recon_kit.parse_feed_xml` | 采集资讯或解析已有订阅源文本 | [采集与订阅源](docs/recon.md#采集与订阅源) |
+| 解析订阅源字节、相对链接、评论热度 | `libs.recon_kit.parse_feed` | 从 XML 字节读取条目并解析相对链接 | [采集与订阅源](docs/recon.md#采集与订阅源) |
 | 资讯时间、热度文本、关键词匹配 | `libs.recon_kit.parse_datetime`、`libs.recon_kit.parse_heat_score` | 规范化时间和热度，查关键词命中 | [时间热度与关键词](docs/recon.md#时间热度与关键词) |
 | 热榜解析、榜单条目、平台标识 | `libs.recon_kit.parse_hotboard_payload`、`libs.recon_kit.hotboard_item_key` | 解析热榜并生成词条或平台标识 | [热榜解析与标识](docs/recon.md#热榜解析与标识) |
 | 热点爬坡、跨平台共振、综合热度 | `libs.recon_kit.compute_rank_velocity`、`libs.recon_kit.compute_cross_platform_resonance` | 比较排名变化与跨平台热度 | [趋势与热度](docs/recon.md#趋势与热度) |
 | 新闻权威核验、多源佐证、官方出处 | `libs.recon_kit.evaluate_authority` | 按独立出处和门槛核验证据 | [权威佐证](docs/recon.md#权威佐证) |
+| 要闻、行业简报、选题方向、引用核查 | `libs.news_brief.build_news_brief` | 校验编辑内容及来源引用，生成可读简报 | [资讯简报](docs/news_brief.md) |
 
 ### 内容策划
 
 | 任务词 | 公开入口 | 适用场景 | 领域说明 |
 |---|---|---|---|
 | 解析排期日期、排期幂等键 | `libs.draft_kit.parse_iso_date`、`libs.draft_kit.schedule_key` | 解析排期日期并生成稳定记录键 | [排期记录](docs/draft.md#排期记录) |
-| 断更天数、滞留选题、排期空档 | `libs.draft_kit.compute_platform_cadence`、`libs.draft_kit.detect_stalled_items` | 分析发布节奏、滞留项和可用日期 | [节奏与空档](docs/draft.md#节奏与空档) |
+| 断更天数、滞留选题、排期空档 | `libs.draft_kit.compute_platform_cadence`、`libs.draft_kit.detect_stalled_items`、`libs.draft_kit.recommend_open_slots` | 分析发布节奏、滞留项和可用日期 | [节奏与空档](docs/draft.md#节奏与空档) |
 | 选题打分、七维评分 | `libs.draft_kit.score_topic_seven_dims` | 按给定维度与权重计算选题分数 | [选题评分](docs/draft.md#选题评分) |
 
 ### 内容复盘
@@ -45,6 +46,7 @@
 |---|---|---|---|
 | 处理缺失值、均值、中位数、覆盖率、变化率 | `libs.review_kit.safe_div`、`libs.review_kit.clean_numbers` | 按缺失值口径计算统计量 | [基础统计](docs/review.md#基础统计) |
 | 互动打分、爆款分组、Top N% | `libs.review_kit.engagement_score`、`libs.review_kit.split_top_group` | 计算互动分并划分高表现与普通组 | [评分与分组](docs/review.md#评分与分组) |
+| 互动率、曝光或触达基数 | `libs.review_kit.engagement_rate` | 使用指定分母计算互动比例或百分数 | [评分与分组](docs/review.md#评分与分组) |
 | 维度 Lift、复盘归因、画像增量 | `libs.review_kit.dimension_lift_table`、`libs.review_kit.extract_profile_deltas` | 对比各维度表现并提取画像信号 | [维度对比与画像](docs/review.md#维度对比与画像) |
 
 ### 代码审计
@@ -92,7 +94,7 @@ python3 -m pip install -e /path/to/libs-checkout
 python3 -c 'from libs.draft_kit import schedule_key; print(schedule_key("zhihu", "2026-12-11", "示例"))'
 ```
 
-现有 Scaffold 工作区也可以直接从源码引入。在工作区根目录将本仓库检出为 `libs/`，然后从工作区根目录运行同一条导入命令。若目录已存在，可以沿用项目记录的提交。
+项目也可以直接使用源码。在项目根目录将本仓库检出为 `libs/`，然后从项目根目录运行同一条导入命令。若目录已存在，可以沿用项目记录的提交。
 
 ```bash
 git clone https://github.com/7skulll/libs.git libs
@@ -107,6 +109,7 @@ git -C libs checkout --detach '<commit-sha>'
 
 - `libs.core` [公共底座领域说明](docs/core.md)
 - `libs.recon_kit` [资讯侦察领域说明](docs/recon.md)
+- `libs.news_brief` [资讯简报领域说明](docs/news_brief.md)
 - `libs.draft_kit` [内容策划领域说明](docs/draft.md)
 - `libs.review_kit` [内容复盘领域说明](docs/review.md)
 - `libs.audit_kit` [代码审计领域说明](docs/audit.md)

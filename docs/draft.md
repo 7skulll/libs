@@ -26,7 +26,7 @@
 - `schedule_key(platform, date_str, title) -> str` — 确定性排期幂等键 `sched_<12hex>`
 - `compute_platform_cadence(items, platforms, anchor_date, window_days=14) -> list[dict]` — 断更天数、未来排期与积压统计
 - `detect_stalled_items(items, anchor_date, stale_days=7) -> list[dict]` — 滞留/过期选题检测
-- `recommend_open_slots(items, platforms, anchor_date, window_days=14, max_slots_per_platform=3) -> list[dict]` — 无冲突空档推荐
+- `recommend_open_slots(items, platforms, anchor_date, window_days=14, max_slots_per_platform=3, *, include_anchor=False) -> list[dict]` — 返回窗口内无冲突日期，`include_anchor=True` 从当天开始，上限为 `None` 时返回全部空档
 - `score_topic_seven_dims(scores, weights=None) -> dict` — 七维选题加权评分与 S/A/B/C 分档
 
 ## 组合示例

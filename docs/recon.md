@@ -97,7 +97,9 @@ assert {item["publisher"]: item["record_ids"] for item in publications} == {
 
 `fetch_url_bytes()` 请求外部来源并返回字节，支持超时、重试和响应大小限制。`parse_feed_xml()` 接收已经解码的 RSS、Atom 或 RDF 文本，可按 `publisher_domain` 筛选发布方。已有文本可直接交给解析函数。
 
-相关入口为 `fetch_url_bytes`、`parse_feed_xml`。
+`parse_feed(raw, source_url, *, limit=500, include_metadata=False)` 接收 RSS 2.0、RSS 1.0/RDF 或 Atom 字节和绝对 HTTP(S) 源地址，解析相对链接，按文档顺序返回 `id`、`title`、`url` 与 UTC `published_at`。打开 `include_metadata` 会额外返回纯文本摘要与评论热度。无效 XML 抛出 `InputInvalidError`，输入超过 2 MiB 或结构上限抛出 `BudgetExceededError`。两个解析入口都只处理输入数据。
+
+相关入口为 `fetch_url_bytes`、`parse_feed_xml`、`parse_feed`。
 
 ## 时间热度与关键词
 

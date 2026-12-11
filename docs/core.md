@@ -6,13 +6,13 @@
 
 JSON 适合整份数据的读取或原子替换，JSONL 适合逐条追加事件。`read_jsonl()` 在文件不存在时返回空列表。目标路径由调用方提供。
 
-相关入口为 `read_json`、`write_json`、`append_jsonl`、`read_jsonl`。
+相关入口为 `read_json`、`write_json`、`write_text`、`append_jsonl`、`read_jsonl`。
 
 ## 结构校验与异常
 
 结构校验使用 JSON Schema Draft 2020-12，需要 `jsonschema`。校验失败时会附上字段位置，调用方可按需指定异常类型。
 
-相关入口为 `validate_json_schema`、`InputInvalidError`、`ScaffoldError`。
+相关入口为 `validate_json_schema`、`InputInvalidError`、`LibraryError`。
 
 ## 文本时间与链接
 
@@ -32,28 +32,21 @@ JSON 适合整份数据的读取或原子替换，JSONL 适合逐条追加事件
 
 相关入口为 `BudgetLedger`、`BudgetExceededError`。
 
-## 工作台辅助
-
-已有工作台可以按需用 `make_envelope()` 构造结果，用 `run_scaffold_checks()` 执行检查目录中的脚本。后者会启动子进程。
-
-相关入口为 `make_envelope`、`run_scaffold_checks`。
-
 ## 公开接口
 
 - `errors`: `InputInvalidError`, `SourceUnavailableError`, `ContractViolationError`, `BudgetExceededError`
 - `io.read_json(path) -> Any` — 读取 UTF-8 JSON，失败抛 `InputInvalidError`
 - `io.write_json(path, data) -> Path` — 原子落盘（`.tmp` + `fsync` + `os.replace`）
+- `io.write_text(path, text) -> Path` — 原子写入 UTF-8 文本
 - `io.append_jsonl(path, record) -> Path` / `io.read_jsonl(path) -> list[dict]` — 只追加结构化 JSONL 事件流读写
 - `io.validate_json_schema(data, schema, error_cls=InputInvalidError) -> None` — Draft 2020-12 校验
-- `io.make_envelope(status, artifacts, evidence, error=None) -> dict` — 构造标准结果包
-- `io.run_scaffold_checks(checks_dir, skip_idempotent=True) -> list[dict]` — 执行可选 `checks/c*.py`
 - `cache.cache_key(namespace, payload) -> str` / `cache.ContentCache(root, max_total_bytes=None)` — 确定性内容寻址产物缓存（原子写入 + LRU 容量淘汰）
 - `budget.BudgetLedger(limit_usd=None, approval_threshold_usd=None, log_path=None)` — 外部调用预算三段式账本（`reserve` / `reconcile` / `release`，超额抛 `BudgetExceededError`）
 - `text.clean_text(raw, max_len=None) -> str` — 剥离 CDATA/HTML/占位符/模板废话
 - `text.parse_as_of(as_of) -> datetime` / `text.format_utc(dt) -> str` — UTC 锚点时钟
 - `text.normalize_url(url) -> str` / `text.canonical_link_key(url) -> str` / `text.host_identity(url) -> str` — URL 规范化、原稿级出处键（合并 www/m/amp 与 http/https）及发布机构/平台标识推导
 - `text.fingerprint(title, url="", prefix="lead") -> str` — 基于规范化 URL（优先）或标题的确定性 12 位指纹 ID
-- `ScaffoldError` — 公共语义异常的基类。
+- `LibraryError` — 公共异常的基类，提供机器可读的错误码与诊断信息。
 - `text.is_placeholder(value) -> bool` / `text.PLACEHOLDERS` / `text.BOILERPLATE_TEXTS` — 占位符判断及现有词表。
 
 ## 调用示例

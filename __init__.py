@@ -1,1 +1,1 @@
-"""Shared deterministic domain libraries for scaffolds (not exposed to agents)."""
+"""Reusable domain operations for Python projects and coding agents."""

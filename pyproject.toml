@@ -3,9 +3,9 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "scaffold-libs"
-version = "2.3.0"
-description = "Reusable domain libraries for Scaffold projects"
+name = "7skulll-libs"
+version = "3.0.0"
+description = "Reusable domain operations for Python projects"
 requires-python = ">=3.10"
 dependencies = [
     "jsonschema>=4.20,<5",

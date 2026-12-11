@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Literal, Sequence
 
 DEFAULT_ENGAGEMENT_WEIGHTS: dict[str, float] = {
     "views": 0.01,
@@ -90,18 +90,52 @@ def engagement_score(
     return round(total, 4) if present else None
 
 
+def engagement_rate(
+    interactions: float | None,
+    denominator: float | None,
+    *,
+    as_percent: bool = False,
+) -> float | None:
+    """用调用方选择的触达、曝光或播放量计算互动率。
+
+    任一输入缺失、非有限或为负，或者分母为零时返回 None。
+    默认返回比例，as_percent=True 时返回百分数。结果不舍入。
+    """
+    if interactions is None or denominator is None:
+        return None
+    if not math.isfinite(interactions) or not math.isfinite(denominator):
+        return None
+    if interactions < 0 or denominator <= 0:
+        return None
+    return interactions / denominator * (100 if as_percent else 1)
+
+
 def split_top_group(
     scored_records: list[dict[str, Any]],
     top_ratio: float = 0.2,
+    *,
+    rounding: Literal["ceil", "nearest"] = "ceil",
+    preserve_input_ties: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], float]:
-    """按 _score 确定性划分为 (top_group, normal_group, threshold)。"""
+    """按 _score 降序划分为 Top 组、普通组及 Top 最低分。
+
+    默认用向上取整计算 Top 条数；nearest 使用 Python round（半数取偶）。
+    有记录时至少取一条。同分默认按 ID 和标题排序，启用 preserve_input_ties
+    时保持同分记录的输入顺序。不修改输入。
+    """
+    if rounding not in ("ceil", "nearest"):
+        raise ValueError(f"unsupported rounding mode: {rounding!r}")
     if not scored_records:
         return [], [], 0.0
-    ordered = sorted(
-        scored_records,
-        key=lambda r: (-float(r["_score"]), str(r.get("id", "")), str(r.get("title", ""))),
-    )
-    top_n = max(1, math.ceil(len(ordered) * top_ratio))
+    if preserve_input_ties:
+        ordered = sorted(scored_records, key=lambda record: -float(record["_score"]))
+    else:
+        ordered = sorted(
+            scored_records,
+            key=lambda r: (-float(r["_score"]), str(r.get("id", "")), str(r.get("title", ""))),
+        )
+    target = len(ordered) * top_ratio
+    top_n = max(1, round(target) if rounding == "nearest" else math.ceil(target))
     top_group = ordered[:top_n]
     normal_group = ordered[top_n:]
     threshold = float(top_group[-1]["_score"])
@@ -114,7 +148,10 @@ def dimension_lift_table(
     top_ids: set[str],
     min_group_size: int = 2,
 ) -> list[dict[str, Any]]:
-    """计算各维度取值（支持单值与列表标签）的均值、爆款率与相对全局均值的 Lift。"""
+    """计算各维度取值的均值、爆款率和相对全局均值的 Lift。
+
+    支持单值与列表标签，同一条记录对同一取值只计一次。
+    """
     overall_mean = mean(r["_score"] for r in scored_records)
     overall_top_rate = safe_div(len(top_ids), len(scored_records)) or 0.0
     rows: list[dict[str, Any]] = []
@@ -126,8 +163,7 @@ def dimension_lift_table(
             if val is None or val == "":
                 continue
             vals = val if isinstance(val, list) else [val]
-            for v in vals:
-                key = str(v).strip()
+            for key in dict.fromkeys(str(value).strip() for value in vals):
                 if key:
                     buckets.setdefault(key, []).append(rec)
 

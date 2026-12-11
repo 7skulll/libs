@@ -128,23 +128,35 @@ def recommend_open_slots(
     platforms: list[str],
     anchor_date: date,
     window_days: int = 14,
-    max_slots_per_platform: int = 3,
+    max_slots_per_platform: int | None = 3,
+    *,
+    include_anchor: bool = False,
 ) -> list[dict[str, str]]:
-    """为各平台推荐未来窗口内无排期冲突的空档日期。"""
+    """按平台输入顺序返回空档，各平台按日期升序。
+
+    窗口由 window_days 个连续日期组成，默认从次日开始；include_anchor
+    为真时从锚点当日开始。已发布和已排期的记录按日期部分占用空档。
+    max_slots_per_platform 为 None 时返回全部空档。窗口或非空上限
+    小于等于零时返回空列表。不修改输入。
+    """
+    if window_days <= 0 or (max_slots_per_platform is not None and max_slots_per_platform <= 0):
+        return []
+
     occupied = {
-        (it.get("platform"), it.get("date"))
+        (it.get("platform"), parse_iso_date(it.get("date")))
         for it in items
         if it.get("status") in ("scheduled", "published")
     }
     slots: list[dict[str, str]] = []
+    first_offset = 0 if include_anchor else 1
     for plat in platforms:
         picked = 0
-        for offset in range(1, window_days + 1):
-            candidate = (anchor_date + timedelta(days=offset)).isoformat()
+        for offset in range(first_offset, first_offset + window_days):
+            candidate = anchor_date + timedelta(days=offset)
             if (plat, candidate) not in occupied:
-                slots.append({"platform": plat, "date": candidate})
+                slots.append({"platform": plat, "date": candidate.isoformat()})
                 picked += 1
-                if picked >= max_slots_per_platform:
+                if max_slots_per_platform is not None and picked >= max_slots_per_platform:
                     break
     return slots
 
