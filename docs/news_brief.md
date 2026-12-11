@@ -8,6 +8,19 @@
 
 无可引用线索或配置错误抛 `InputInvalidError`。回调返回格式错误或虚构来源 ID 抛 `ContractViolationError`。回调的异常传回调用方。库不访问网络、读写文件或读取时钟。编辑审核负责判断文字是否得到来源支持。
 
+回调收到的 `request` 包含 `instruction`、`editorial_config`、`leads` 和 `response_schema`。库把标准线索卡的 `card["source"]["name"]` 映射为 `request["leads"][i]["source"]`，回调中可直接读取这个来源名称字符串。缺省的 `published_at` 和 `summary` 会以空字符串传入。单条线索的完整形状如下。
+
+```json
+{
+  "id": "lead_0123456789ab",
+  "title": "剪辑工具发布导出预设",
+  "url": "https://example.com/news/export",
+  "source": "产品动态",
+  "published_at": "",
+  "summary": ""
+}
+```
+
 ## 调用示例
 
 ```python
@@ -26,11 +39,12 @@ lead = build_lead_card(
 
 def generate(request):
     # 回放示例。实际项目可在这个回调里调用模型并按 response_schema 解码。
-    lead_ids = [request["leads"][0]["id"]]
+    first_lead = request["leads"][0]
+    lead_ids = [first_lead["id"]]
     return {
         "headlines": [{
             "title": "剪辑工具更新",
-            "summary": "产品动态发布了新增导出预设的消息。",
+            "summary": f"{first_lead['source']}发布了新增导出预设的消息。",
             "lead_ids": lead_ids,
         }],
         "topics": [{

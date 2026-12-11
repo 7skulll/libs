@@ -13,6 +13,8 @@
 
 已有标准线索卡时，直接调用 `dedupe_leads(leads)`。原始标题和链接可以先交给 `build_lead_card()`，由它清洗标题并规范化 URL。空标题或占位标题会返回 `None`。
 
+`build_lead_card()` 通过 `heat_text` 接收原始热度文本，返回的 `heat` 含清洗后的 `text` 和解析后的 `score`。线索卡的来源名通过 `card["source"]["name"]` 读取，`source` 还包含 `key`、`ref` 和 `fetched_at`。
+
 `dedupe_leads()` 按输入顺序处理。非空的规范化 URL 相同，或者非空标题在去掉空白并忽略大小写后相同，都会被视为重复。函数保留先出现的线索，返回去重后的列表和移除条数。如果项目有来源优先级，可以在调用前排序。操作只处理内存数据。
 
 ```python

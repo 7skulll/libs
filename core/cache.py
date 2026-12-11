@@ -12,6 +12,7 @@ import pathlib
 import shutil
 import tempfile
 import time
+from collections.abc import Callable
 from typing import Any
 
 from libs.core.errors import InputInvalidError
@@ -103,16 +104,61 @@ class ContentCache:
         src = pathlib.Path(source_path).expanduser().resolve()
         if not src.is_file():
             raise InputInvalidError(f"cache source file not found: {src}")
+        return self._put_artifact(key, src.name, lambda path: shutil.copyfile(src, path), metadata)
 
+    def put_bytes(
+        self, key: str, data: bytes, *, metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """直接缓存字节，返回与 ``put()`` 相同的记录。"""
+        if not isinstance(data, bytes):
+            raise InputInvalidError("cache data must be bytes")
+        return self._put_artifact(key, "content", lambda path: path.write_bytes(data), metadata)
+
+    def put_json(
+        self, key: str, data: Any, *, metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """将可序列化的数据存为 UTF-8 JSON，返回与 ``put()`` 相同的记录。"""
+        try:
+            payload = json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            raise InputInvalidError(f"cache data is not JSON-serializable: {exc}") from exc
+        return self.put_bytes(key, payload, metadata=metadata)
+
+    def get_bytes(self, key: str) -> bytes | None:
+        """读回产物字节并更新访问时间，未命中时返回 ``None``。"""
+        try:
+            entry = self.get(key)
+            if entry is None:
+                return None
+            return pathlib.Path(entry["path"]).read_bytes()
+        except FileNotFoundError:
+            return None
+
+    def get_json(self, key: str, *, default: Any = None) -> Any:
+        """读回 UTF-8 JSON，未命中时返回 ``default``，格式错误抛 ``InputInvalidError``。"""
+        payload = self.get_bytes(key)
+        if payload is None:
+            return default
+        try:
+            return json.loads(payload.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise InputInvalidError(f"invalid JSON for cache key {key!r}: {exc}") from exc
+
+    def _put_artifact(
+        self,
+        key: str,
+        artifact_name: str,
+        write_artifact: Callable[[pathlib.Path], object],
+        metadata: dict[str, Any] | None,
+    ) -> dict[str, Any]:
         edir = self._entry_dir(key)
         edir.mkdir(parents=True, exist_ok=True)
-        artifact_name = src.name
         dst = edir / artifact_name
 
         fd, tmp_name = tempfile.mkstemp(prefix=f".{artifact_name}.", suffix=".tmp", dir=str(edir))
         os.close(fd)
         try:
-            shutil.copyfile(src, tmp_name)
+            write_artifact(pathlib.Path(tmp_name))
             os.replace(tmp_name, dst)
         except Exception:
             if os.path.exists(tmp_name):

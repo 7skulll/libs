@@ -60,6 +60,46 @@ class CoreExtrasTests(unittest.TestCase):
             self.assertIsNotNone(cache.get(key_b))
             self.assertEqual(cache.stats()["entry_count"], 1)
 
+    def test_content_cache_inline_data_and_file_reads(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            cache = ContentCache(root / "cache")
+            payload = b"\x00\xff"
+            blob = cache.put_bytes("blob", payload, metadata={"kind": "image"})
+            self.assertEqual(cache.get("blob"), blob)
+            self.assertEqual(cache.get_bytes("blob"), payload)
+            cache.put_bytes("empty", b"")
+            self.assertEqual(cache.get_bytes("empty"), b"")
+            self.assertIsNone(cache.get_bytes("missing"))
+
+            document = {"title": "简报", "leads": [{"id": "a", "score": 3}]}
+            cache.put_json("brief", document)
+            self.assertEqual(cache.get_json("brief"), document)
+            with self.assertRaises(InputInvalidError):
+                cache.put_json("brief", {"raw": payload})
+            self.assertEqual(cache.get_json("brief"), document)
+
+            source = root / "null.json"
+            source.write_text("null", encoding="utf-8")
+            entry = cache.put("json-file", source)
+            self.assertEqual(pathlib.Path(entry["path"]).name, source.name)
+            self.assertIsNone(cache.get_json("json-file", default="miss"))
+            self.assertEqual(cache.get_json("missing", default="miss"), "miss")
+            with self.assertRaises(InputInvalidError):
+                cache.get_json("blob")
+
+    def test_content_cache_inline_writes_share_capacity_with_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            cache = ContentCache(root / "cache", max_total_bytes=3)
+            source = root / "old.bin"
+            source.write_bytes(b"old")
+            cache.put("file", source)
+            cache.put_json("inline", [1])
+            self.assertIsNone(cache.get("file"))
+            self.assertEqual(cache.get_json("inline"), [1])
+            self.assertEqual(cache.stats(), {"entry_count": 1, "total_bytes": 3})
+
     def test_budget_ledger_reserve_reconcile_release_and_persist(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             log_path = pathlib.Path(td) / "budget.json"

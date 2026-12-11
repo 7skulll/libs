@@ -15,7 +15,7 @@
 | 读写 JSON、原子写文本、追加 JSONL | `libs.core.read_json`、`libs.core.write_json`、`libs.core.write_text` | 读取 JSON，原子写入 JSON 或文本，追加和读取 JSONL | [结构化读写](docs/core.md#结构化读写) |
 | 校验 Schema、错误类型 | `libs.core.validate_json_schema`、`libs.core.InputInvalidError` | 校验数据结构并定位字段错误 | [结构校验与异常](docs/core.md#结构校验与异常) |
 | 清理标题、解析 UTC 时间、移除追踪参数、链接指纹 | `libs.core.clean_text`、`libs.core.parse_as_of` | 清洗文本、对齐时间锚点、规范化链接和生成指纹 | [文本时间与链接](docs/core.md#文本时间与链接) |
-| 复用中间产物、缓存键、容量淘汰 | `libs.core.cache_key`、`libs.core.ContentCache` | 按确定性键保存、查找和淘汰中间产物 | [内容缓存](docs/core.md#内容缓存) |
+| 复用中间产物、文件缓存、字节缓存、JSON 缓存、容量淘汰 | `libs.core.cache_key`、`libs.core.ContentCache` | 按确定性键读写文件、字节和 JSON，按容量淘汰旧条目 | [内容缓存](docs/core.md#内容缓存) |
 | 预留调用费用、结算用量、释放预算 | `libs.core.BudgetLedger`、`libs.core.BudgetExceededError` | 跟踪调用费用的预留、结算与取消 | [预算账本](docs/core.md#预算账本) |
 
 ### 资讯侦察
@@ -102,6 +102,13 @@ git -C libs checkout --detach '<commit-sha>'
 ```
 
 将 `<commit-sha>` 替换为项目选定的提交。通过源码直接使用 `validate_json_schema()` 时，在项目的 Python 环境中安装 `jsonschema>=4.20,<5`。可编辑安装会自动安装此依赖。接口的文件读写、网络请求和子进程等行为见对应说明。
+
+如果宿主项目的测试放在 `tests/`，可以直接运行 `pytest tests`，也可以在宿主项目的 `pyproject.toml` 中配置默认收集范围，以免从根目录运行 `pytest` 时一并收集 `libs/tests/`。
+
+```toml
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+```
 
 ## 公开能力索引
 

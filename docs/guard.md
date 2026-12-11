@@ -22,7 +22,7 @@
 
 ## 脱敏与审计
 
-扫描返回脱敏预览，替换接口产出脱敏文本。`build_audit_event()` 构造可序列化的 UTC 事件字典。事件的写入位置和保留规则由项目决定。
+扫描返回脱敏预览。`redact_secrets(text)` 返回二元组，按 `safe_text, hit_count = redact_secrets(text)` 解包，分别取得脱敏后的字符串和命中次数。`build_audit_event()` 构造可序列化的 UTC 事件字典。事件的写入位置和保留规则由项目决定。
 
 相关入口为 `scan_secrets`、`redact_secrets`、`build_audit_event`。
 

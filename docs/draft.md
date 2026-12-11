@@ -16,7 +16,7 @@
 
 ## 选题评分
 
-传入各维度的分值，可覆盖默认权重。函数返回总分、分档和各维度明细。项目决定怎么使用评分。
+传入各维度的分值，可覆盖默认权重。默认评分使用百分制，`total_score` 为加权总分，`tier` 为分档。返回示例为 `{"total_score": 81.0, "tier": "A"}`。
 
 相关入口为 `score_topic_seven_dims`。
 
@@ -27,7 +27,7 @@
 - `compute_platform_cadence(items, platforms, anchor_date, window_days=14) -> list[dict]` — 断更天数、未来排期与积压统计
 - `detect_stalled_items(items, anchor_date, stale_days=7) -> list[dict]` — 滞留/过期选题检测
 - `recommend_open_slots(items, platforms, anchor_date, window_days=14, max_slots_per_platform=3, *, include_anchor=False) -> list[dict]` — 返回窗口内无冲突日期，`include_anchor=True` 从当天开始，上限为 `None` 时返回全部空档
-- `score_topic_seven_dims(scores, weights=None) -> dict` — 七维选题加权评分与 S/A/B/C 分档
+- `score_topic_seven_dims(scores, weights=None)` 返回 `{"total_score": float, "tier": "S" | "A" | "B" | "C"}`，分别为七维加权总分和分档。
 
 ## 组合示例
 

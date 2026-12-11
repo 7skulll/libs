@@ -24,6 +24,18 @@ JSON 适合整份数据的读取或原子替换，JSONL 适合逐条追加事件
 
 使用命名空间和稳定输入生成键。`ContentCache.put()` 写入产物副本，`get()` 返回命中信息或 `None`，`stats()` 查看容量，`evict_to_limit()` 可清理旧条目。读命中会尽力更新最近访问时间，容量限制可能触发删除。
 
+- `put_bytes(key, data, *, metadata=None)` 写入 `bytes`，`put_json(key, data, *, metadata=None)` 写入可 JSON 序列化的数据（UTF-8）。两者都返回与 `put()` 相同的记录，包含 `key`、`path`、`size_bytes`、`metadata` 和 `created_ts`。数据类型或 JSON 序列化错误会抛出 `InputInvalidError`。
+- `get_bytes(key) -> bytes | None` 读回字节，未命中时返回 `None`。`get_json(key, *, default=None)` 读回 JSON，未命中时返回 `default`，内容格式错误时抛出 `InputInvalidError`。可以传入自定义的 `default` 来区分未命中和已缓存的 JSON `null`。
+
+```python
+from libs.core import ContentCache, cache_key
+
+cache = ContentCache("out/cache", max_total_bytes=10_000_000)
+key = cache_key("brief", {"date": "2026-12-11"})
+cache.put_json(key, {"title": "创作者工具简报"}, metadata={"stage": "draft"})
+assert cache.get_json(key) == {"title": "创作者工具简报"}
+```
+
 相关入口为 `cache_key`、`ContentCache`。
 
 ## 预算账本
@@ -40,7 +52,7 @@ JSON 适合整份数据的读取或原子替换，JSONL 适合逐条追加事件
 - `io.write_text(path, text) -> Path` — 原子写入 UTF-8 文本
 - `io.append_jsonl(path, record) -> Path` / `io.read_jsonl(path) -> list[dict]` — 只追加结构化 JSONL 事件流读写
 - `io.validate_json_schema(data, schema, error_cls=InputInvalidError) -> None` — Draft 2020-12 校验
-- `cache.cache_key(namespace, payload) -> str` / `cache.ContentCache(root, max_total_bytes=None)` — 确定性内容寻址产物缓存（原子写入 + LRU 容量淘汰）
+- `cache.cache_key(namespace, payload) -> str` / `cache.ContentCache(root, *, max_total_bytes=None)` — 确定性内容寻址产物缓存（原子写入 + LRU 容量淘汰）
 - `budget.BudgetLedger(limit_usd=None, approval_threshold_usd=None, log_path=None)` — 外部调用预算三段式账本（`reserve` / `reconcile` / `release`，超额抛 `BudgetExceededError`）
 - `text.clean_text(raw, max_len=None) -> str` — 剥离 CDATA/HTML/占位符/模板废话
 - `text.parse_as_of(as_of) -> datetime` / `text.format_utc(dt) -> str` — UTC 锚点时钟

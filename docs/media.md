@@ -48,6 +48,8 @@
 
 渲染前检查输入片段的区间、素材字段、镜头重复和静态画面风险。评分适合为项目提供诊断和后续人工检查的线索。
 
+`validate_timeline_cuts(cuts, *, check_files=False)` 返回 `{"ok": bool, "total_duration_sec": float, "errors": list[str]}`。通过 `ok` 判断校验是否通过，时长以秒计。
+
 相关入口为 `validate_timeline_cuts`、`score_slideshow_risk`、`check_shot_variation`。
 
 ## 公开接口
