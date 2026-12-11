@@ -65,7 +65,7 @@
 | 路径范围、外发域名、沙箱配置 | `libs.guard_kit.validate_path_scope`、`libs.guard_kit.validate_egress_url` | 描述和检查文件、网络与隔离边界 | [路径外发与沙箱](docs/guard.md#路径外发与沙箱) |
 | 标记数据来源、信任度、污点传播 | `libs.guard_kit.tag_value`、`libs.guard_kit.propagate_taint` | 跟踪数据来源、信任度和敏感度 | [数据血缘与信息流](docs/guard.md#数据血缘与信息流) |
 | 工具调用门禁、凭证授权 | `libs.guard_kit.evaluate_tool_call`、`libs.guard_kit.authorize_credential_use` | 检查工具或凭证调用是否符合项目策略 | [工具与凭证决策](docs/guard.md#工具与凭证决策) |
-| 检测密钥、敏感数据脱敏、审计日志 | `libs.guard_kit.scan_secrets`、`libs.guard_kit.redact_secrets` | 脱敏敏感内容并生成审计事件 | [脱敏与审计](docs/guard.md#脱敏与审计) |
+| 检测密钥、敏感数据脱敏、结构化脱敏、审计日志 | `libs.guard_kit.scan_secrets`、`libs.guard_kit.redact_secrets`、`libs.guard_kit.redact_structure` | 脱敏文本或嵌套结构中的敏感内容并生成审计事件 | [脱敏与审计](docs/guard.md#脱敏与审计) |
 
 ### 音视频制作
 

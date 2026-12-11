@@ -22,9 +22,9 @@
 
 ## 脱敏与审计
 
-扫描返回脱敏预览。`redact_secrets(text)` 返回二元组，按 `safe_text, hit_count = redact_secrets(text)` 解包，分别取得脱敏后的字符串和命中次数。`build_audit_event()` 构造可序列化的 UTC 事件字典。事件的写入位置和保留规则由项目决定。
+扫描返回脱敏预览。`redact_secrets(text)` 返回二元组，按 `safe_text, hit_count = redact_secrets(text)` 解包，分别取得脱敏后的字符串和命中次数；`redact_structure(data)` 递归脱敏嵌套 `dict`（值）、`list`、`tuple` 与 `str`，同样返回 `(safe_data, hit_count)` 且不修改原对象。`build_audit_event()` 构造可序列化的 UTC 事件字典。事件的写入位置和保留规则由项目决定。
 
-相关入口为 `scan_secrets`、`redact_secrets`、`build_audit_event`。
+相关入口为 `scan_secrets`、`redact_secrets`、`redact_structure`、`build_audit_event`。
 
 ## 公开接口
 
@@ -34,7 +34,7 @@
 - `propagate_taint(*items, value=None) -> dict` — 保守格（最低信任度、最高敏感度、血缘并集）污点传播
 - `check_flow_policy(tainted_item, *, min_trust="trusted", max_sensitivity="internal", blocked_labels=None) -> dict` — Sink 边界信息流策略校验
 - `evaluate_tool_call(tool_name, args, policy, *, tainted_args=None) -> dict` — 确定性工具调用策略门禁（`allow` / `require_approval` / `deny`）
-- `scan_secrets(text, *, extra_patterns=None) -> list[dict]` / `redact_secrets(text, *, extra_patterns=None) -> tuple[str, int]` — 明文密钥扫描（仅返回脱敏预览）与脱敏替换
+- `scan_secrets(text, *, extra_patterns=None) -> list[dict]` / `redact_secrets(text, *, extra_patterns=None) -> tuple[str, int]` / `redact_structure(data, *, extra_patterns=None) -> tuple[Any, int]` — 明文密钥扫描（仅返回脱敏预览）、文本脱敏与递归结构化脱敏
 - `authorize_credential_use(credential_ref, target_url, broker_policy, *, method="GET") -> dict` — Credential Broker 域名/方法/路径前缀鉴权
 - `build_sandbox_profile(*, workspace_root, writable_paths=None, read_only_paths=None, denied_paths=None, allowed_domains=None, allow_network=False) -> dict` — 生成标准化沙箱隔离策略 JSON
 - `build_audit_event(*, action, decision, actor, tool_name="", reason="", timestamp=None, metadata=None) -> dict` — 构造自动脱敏的 UTC 安全审计事件

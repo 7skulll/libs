@@ -14,6 +14,7 @@ from libs.guard_kit import (
     evaluate_tool_call,
     propagate_taint,
     redact_secrets,
+    redact_structure,
     scan_secrets,
     tag_value,
     validate_egress_url,
@@ -155,6 +156,29 @@ class GuardKitTests(unittest.TestCase):
         self.assertTrue(profile["network"]["enabled"])
         self.assertEqual(profile["network"]["allowed_domains"], ["api.github.com"])
         self.assertIn(".env", profile["filesystem"]["deny_patterns"])
+
+    def test_redact_structure_nested_and_immutable(self) -> None:
+        secret_a = "sk-proj-1234567890abcdef1234567890abcdef"
+        secret_b = "ghp_1234567890abcdef1234567890abcdef1234"
+        original = {
+            "note": f"key={secret_a}",
+            "items": [f"gh={secret_b}", 42, None, True],
+            "nested": (f"again {secret_a}", {"ok": "plain"}),
+        }
+        redacted, count = redact_structure(original)
+        self.assertEqual(count, 3)
+        self.assertNotIn(secret_a, redacted["note"])
+        self.assertNotIn(secret_b, redacted["items"][0])
+        self.assertEqual(redacted["items"][1:], [42, None, True])
+        self.assertIsInstance(redacted["nested"], tuple)
+        self.assertNotIn(secret_a, redacted["nested"][0])
+        self.assertEqual(redacted["nested"][1]["ok"], "plain")
+        # Must not mutate original input
+        self.assertIn(secret_a, original["note"])
+        self.assertIn(secret_b, original["items"][0])
+
+        with self.assertRaises(InputInvalidError):
+            redact_structure({"ok": "text"}, extra_patterns={"broken": "["})
 
 
 if __name__ == "__main__":

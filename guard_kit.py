@@ -404,6 +404,37 @@ def scan_secrets(
     return hits
 
 
+def _compile_secret_patterns(
+    extra_patterns: dict[str, str] | None = None,
+) -> list[tuple[str, re.Pattern[str]]]:
+    patterns = dict(DEFAULT_SECRET_PATTERNS)
+    if extra_patterns:
+        patterns.update(extra_patterns)
+    compiled_list: list[tuple[str, re.Pattern[str]]] = []
+    for name, regex in patterns.items():
+        try:
+            compiled_list.append((name, re.compile(regex)))
+        except re.error as exc:
+            raise InputInvalidError(f"invalid regex for pattern {name!r}: {exc}") from exc
+    return compiled_list
+
+
+def _redact_text_compiled(
+    text: str,
+    compiled_patterns: list[tuple[str, re.Pattern[str]]],
+    replacement_template: str,
+) -> tuple[str, int]:
+    if not text:
+        return "", 0
+    redacted = text
+    total = 0
+    for name, compiled in compiled_patterns:
+        placeholder = replacement_template.format(name=name)
+        redacted, count = compiled.subn(placeholder, redacted)
+        total += count
+    return redacted, total
+
+
 def redact_secrets(
     text: str,
     *,
@@ -415,24 +446,59 @@ def redact_secrets(
     输入：待脱敏字符串、可选 ``extra_patterns`` 与替换模板。
     输出：``(redacted_text, redacted_count)``。
     副作用：无（纯计算）。
+    失败：自定义正则语法错误时抛 ``InputInvalidError``。
     """
     if not text:
         return "", 0
-    patterns = dict(DEFAULT_SECRET_PATTERNS)
-    if extra_patterns:
-        patterns.update(extra_patterns)
+    compiled = _compile_secret_patterns(extra_patterns)
+    return _redact_text_compiled(text, compiled, replacement_template)
 
-    redacted = text
-    total = 0
-    for name, regex in patterns.items():
-        try:
-            compiled = re.compile(regex)
-        except re.error as exc:
-            raise InputInvalidError(f"invalid regex for pattern {name!r}: {exc}") from exc
-        placeholder = replacement_template.format(name=name)
-        redacted, count = compiled.subn(placeholder, redacted)
-        total += count
-    return redacted, total
+
+def redact_structure(
+    data: Any,
+    *,
+    extra_patterns: dict[str, str] | None = None,
+    replacement_template: str = "[REDACTED:{name}]",
+) -> tuple[Any, int]:
+    """递归脱敏嵌套结构（``str`` / ``dict`` 值 / ``list`` / ``tuple``）中的明文密钥。
+
+    输入：任意嵌套对象、可选 ``extra_patterns`` 与替换模板。
+    输出：``(redacted_data, redacted_count)``；不修改传入对象，保留字典键与非字符串标量不变。
+    副作用：无（纯计算）。
+    失败：自定义正则语法错误时抛 ``InputInvalidError``。
+    """
+    compiled = _compile_secret_patterns(extra_patterns)
+
+    def _walk(value: Any) -> tuple[Any, int]:
+        if isinstance(value, str):
+            return _redact_text_compiled(value, compiled, replacement_template)
+        if isinstance(value, dict):
+            total = 0
+            out_dict: dict[Any, Any] = {}
+            for k, v in value.items():
+                cleaned, count = _walk(v)
+                out_dict[k] = cleaned
+                total += count
+            return out_dict, total
+        if isinstance(value, list):
+            total = 0
+            out_list: list[Any] = []
+            for item in value:
+                cleaned, count = _walk(item)
+                out_list.append(cleaned)
+                total += count
+            return out_list, total
+        if isinstance(value, tuple):
+            total = 0
+            out_items: list[Any] = []
+            for item in value:
+                cleaned, count = _walk(item)
+                out_items.append(cleaned)
+                total += count
+            return tuple(out_items), total
+        return value, 0
+
+    return _walk(data)
 
 
 def _iter_string_values(obj: Any) -> list[str]:
