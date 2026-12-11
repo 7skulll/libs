@@ -90,6 +90,26 @@ def engagement_score(
     return round(total, 4) if present else None
 
 
+def engagement_rate(
+    interactions: float | None,
+    denominator: float | None,
+    *,
+    as_percent: bool = False,
+) -> float | None:
+    """用调用方选择的触达、曝光或播放量计算互动率。
+
+    任一输入缺失、非有限或为负，或者分母为零时返回 None。
+    默认返回比例，as_percent=True 时返回百分数。结果不舍入。
+    """
+    if interactions is None or denominator is None:
+        return None
+    if not math.isfinite(interactions) or not math.isfinite(denominator):
+        return None
+    if interactions < 0 or denominator <= 0:
+        return None
+    return interactions / denominator * (100 if as_percent else 1)
+
+
 def split_top_group(
     scored_records: list[dict[str, Any]],
     top_ratio: float = 0.2,
@@ -114,7 +134,10 @@ def dimension_lift_table(
     top_ids: set[str],
     min_group_size: int = 2,
 ) -> list[dict[str, Any]]:
-    """计算各维度取值（支持单值与列表标签）的均值、爆款率与相对全局均值的 Lift。"""
+    """计算各维度取值的均值、爆款率和相对全局均值的 Lift。
+
+    支持单值与列表标签，同一条记录对同一取值只计一次。
+    """
     overall_mean = mean(r["_score"] for r in scored_records)
     overall_top_rate = safe_div(len(top_ids), len(scored_records)) or 0.0
     rows: list[dict[str, Any]] = []
@@ -126,8 +149,7 @@ def dimension_lift_table(
             if val is None or val == "":
                 continue
             vals = val if isinstance(val, list) else [val]
-            for v in vals:
-                key = str(v).strip()
+            for key in dict.fromkeys(str(value).strip() for value in vals):
                 if key:
                     buckets.setdefault(key, []).append(rec)
 

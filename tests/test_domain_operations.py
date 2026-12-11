@@ -1,0 +1,85 @@
+import unittest
+from datetime import date
+
+from libs.core.errors import BudgetExceededError, InputInvalidError
+from libs.draft_kit import recommend_open_slots
+from libs.recon_kit import parse_feed
+from libs.review_kit import dimension_lift_table, engagement_rate
+
+
+class FeedTests(unittest.TestCase):
+    source = "https://example.com/news/feed.xml"
+
+    def test_rss_items_include_links_ids_and_utc_dates(self):
+        raw = b"""<rss><channel>
+          <item><title> </title></item>
+          <item><title>A &amp; B</title><guid isPermaLink="false">post-1</guid>
+            <link>../posts/1</link><pubDate>Thu, 29 Oct 2026 10:00:00 +0800</pubDate></item>
+          <item><title>Post 2</title><guid>https://example.com/posts/2</guid></item>
+        </channel></rss>"""
+        self.assertEqual(parse_feed(raw, self.source, limit=1), [{
+            "id": "post-1",
+            "title": "A & B",
+            "url": "https://example.com/posts/1",
+            "published_at": "2026-10-29T02:00:00Z",
+        }])
+        self.assertEqual(parse_feed(raw, self.source)[1]["url"], "https://example.com/posts/2")
+        self.assertEqual(parse_feed(raw, self.source, limit=0), [])
+
+    def test_atom_resolves_alternate_links_with_nested_bases(self):
+        raw = b"""<feed xmlns="http://www.w3.org/2005/Atom" xml:base="/blog/">
+          <entry xml:base="posts/"><title>Example</title><id>tag:example.com,2026:1</id>
+            <link rel="self" href="api/1"/>
+            <link href="javascript:noop"/>
+            <link xml:base="2026/" href="1"/>
+            <updated>2026-10-29T02:00:00</updated>
+          </entry>
+        </feed>"""
+        item, = parse_feed(raw, self.source)
+        self.assertEqual(item["url"], "https://example.com/blog/posts/2026/1")
+        self.assertIsNone(item["published_at"])
+
+    def test_rdf_reads_dublin_core_date_and_identifier(self):
+        raw = b"""<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+          xmlns="http://purl.org/rss/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/">
+          <channel/><item rdf:about="post-1"><title>Example</title>
+            <dc:date>2026-10-29T02:00:00Z</dc:date></item></rdf:RDF>"""
+        item, = parse_feed(raw, self.source)
+        self.assertEqual(item["id"], "post-1")
+        self.assertEqual(item["published_at"], "2026-10-29T02:00:00Z")
+        self.assertEqual(item["url"], "")
+
+    def test_rejects_invalid_input_and_bounds_xml(self):
+        for raw in (b"<rss>", b"<html/>", "<!DOCTYPE rss><rss/>".encode("utf-16")):
+            with self.subTest(raw=raw), self.assertRaises(InputInvalidError):
+                parse_feed(raw, self.source)
+        with self.assertRaises(InputInvalidError):
+            parse_feed(b"<rss><channel/></rss>", self.source, limit=1.5)
+        with self.assertRaises(BudgetExceededError):
+            parse_feed(b"x" * (2 * 1024 * 1024 + 1), self.source)
+        with self.assertRaises(BudgetExceededError):
+            parse_feed(b"<x>" * 34 + b"</x>" * 34, self.source)
+
+
+class PlanningAndReviewTests(unittest.TestCase):
+    def test_occupied_dates_and_zero_limit(self):
+        anchor = date(2026, 12, 11)
+        items = [{"platform": "zhihu", "date": "2026-12-12T09:00:00+08:00", "status": "scheduled"}]
+        self.assertEqual(recommend_open_slots(items, ["zhihu"], anchor, window_days=2),
+                         [{"platform": "zhihu", "date": "2026-12-13"}])
+        self.assertEqual(recommend_open_slots(items, ["zhihu"], anchor, max_slots_per_platform=0), [])
+
+    def test_engagement_rate_units_and_missing_data(self):
+        self.assertEqual(engagement_rate(25, 1000), 0.025)
+        self.assertEqual(engagement_rate(25, 1000, as_percent=True), 2.5)
+        self.assertEqual(engagement_rate(0, 1000), 0)
+        for numerator, denominator in ((25, 0), (None, 1000), (-1, 1000), (1, float("inf"))):
+            with self.subTest(numerator=numerator, denominator=denominator):
+                self.assertIsNone(engagement_rate(numerator, denominator))
+
+    def test_duplicate_labels_cannot_satisfy_minimum_sample_size(self):
+        records = [{"id": "p1", "_score": 10, "tags": ["A", " A "]}]
+        self.assertEqual(dimension_lift_table(records, ["tags"], {"p1"}), [])
+        records.append({"id": "p2", "_score": 30, "tags": ["A"]})
+        row, = dimension_lift_table(records, ["tags"], {"p1"})
+        self.assertEqual((row["sample_size"], row["top_hit_count"], row["mean_score"]), (2, 1, 20))
