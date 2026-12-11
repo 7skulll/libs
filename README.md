@@ -62,7 +62,7 @@ git -C libs checkout --detach '<commit-sha>'
 - `schedule_key(platform, date_str, title) -> str` — 确定性排期幂等键 `sched_<12hex>`
 - `compute_platform_cadence(items, platforms, anchor_date, window_days=14) -> list[dict]` — 断更天数、未来排期与积压统计
 - `detect_stalled_items(items, anchor_date, stale_days=7) -> list[dict]` — 滞留/过期选题检测
-- `recommend_open_slots(items, platforms, anchor_date, window_days=14, max_slots_per_platform=3) -> list[dict]` — 推荐次日至窗口末日（含）的无冲突空档。已有排期按日期部分占用空档。窗口或上限小于等于 0 时返回空列表。
+- `recommend_open_slots(items, platforms, anchor_date, window_days=14, max_slots_per_platform=3, *, include_anchor=False) -> list[dict]` — 返回窗口内无冲突空档。默认从次日起算，`include_anchor=True` 从当天起算。上限为 `None` 时返回全部空档。已有排期按日期部分占用空档。窗口或非空上限小于等于 0 时返回空列表。
 - `score_topic_seven_dims(scores, weights=None) -> dict` — 七维选题加权评分与 S/A/B/C 分档
 
 ---
@@ -71,7 +71,7 @@ git -C libs checkout --detach '<commit-sha>'
 - `safe_div / mean / median / coverage / pct_change` — 缺失值安全统计原语（除 0 返回 `None`）
 - `engagement_score(record, weights=None) -> float | None` — 加权互动综合分
 - `engagement_rate(interactions, denominator, *, as_percent=False) -> float | None` — 调用方传入所选触达、曝光或播放量。默认返回未舍入的比例，也可返回百分数。缺失、非有限、负数或零分母返回 `None`。
-- `split_top_group(scored_records, top_ratio=0.2) -> tuple[list, list, float]` — Top N% 爆款分组
+- `split_top_group(scored_records, top_ratio=0.2, *, rounding="ceil", preserve_input_ties=False) -> tuple[list, list, float]` — Top N% 分组。默认向上取整并按 ID、标题处理同分项，`rounding="nearest"` 使用 Python `round`，`preserve_input_ties=True` 保持同分项输入顺序。
 - `dimension_lift_table(scored_records, dimensions, top_ids, min_group_size=2) -> list[dict]` — 多维 Lift 归因表。同一条记录中的重复标签只计一次。
 - `extract_profile_deltas(lift_rows, source_ref, fetched_at, reinforce_lift=1.25, avoid_lift=0.75) -> list[dict]` — 画像增量候选
 

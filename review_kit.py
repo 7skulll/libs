@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Literal, Sequence
 
 DEFAULT_ENGAGEMENT_WEIGHTS: dict[str, float] = {
     "views": 0.01,
@@ -113,15 +113,29 @@ def engagement_rate(
 def split_top_group(
     scored_records: list[dict[str, Any]],
     top_ratio: float = 0.2,
+    *,
+    rounding: Literal["ceil", "nearest"] = "ceil",
+    preserve_input_ties: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], float]:
-    """按 _score 确定性划分为 (top_group, normal_group, threshold)。"""
+    """按 _score 降序划分为 Top 组、普通组及 Top 最低分。
+
+    默认用向上取整计算 Top 条数；nearest 使用 Python round（半数取偶）。
+    有记录时至少取一条。同分默认按 ID 和标题排序，启用 preserve_input_ties
+    时保持同分记录的输入顺序。不修改输入。
+    """
+    if rounding not in ("ceil", "nearest"):
+        raise ValueError(f"unsupported rounding mode: {rounding!r}")
     if not scored_records:
         return [], [], 0.0
-    ordered = sorted(
-        scored_records,
-        key=lambda r: (-float(r["_score"]), str(r.get("id", "")), str(r.get("title", ""))),
-    )
-    top_n = max(1, math.ceil(len(ordered) * top_ratio))
+    if preserve_input_ties:
+        ordered = sorted(scored_records, key=lambda record: -float(record["_score"]))
+    else:
+        ordered = sorted(
+            scored_records,
+            key=lambda r: (-float(r["_score"]), str(r.get("id", "")), str(r.get("title", ""))),
+        )
+    target = len(ordered) * top_ratio
+    top_n = max(1, round(target) if rounding == "nearest" else math.ceil(target))
     top_group = ordered[:top_n]
     normal_group = ordered[top_n:]
     threshold = float(top_group[-1]["_score"])

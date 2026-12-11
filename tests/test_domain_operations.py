@@ -4,7 +4,7 @@ from datetime import date
 from libs.core.errors import BudgetExceededError, InputInvalidError
 from libs.draft_kit import recommend_open_slots
 from libs.recon_kit import parse_feed
-from libs.review_kit import dimension_lift_table, engagement_rate
+from libs.review_kit import dimension_lift_table, engagement_rate, split_top_group
 
 
 class FeedTests(unittest.TestCase):
@@ -78,6 +78,23 @@ class PlanningAndReviewTests(unittest.TestCase):
         self.assertEqual(recommend_open_slots(items, ["zhihu"], anchor, window_days=2),
                          [{"platform": "zhihu", "date": "2026-12-13"}])
         self.assertEqual(recommend_open_slots(items, ["zhihu"], anchor, max_slots_per_platform=0), [])
+
+    def test_calendar_window_can_include_anchor_and_return_every_slot(self):
+        anchor = date(2026, 12, 11)
+        slots = recommend_open_slots([], ["zhihu"], anchor, 5, None, include_anchor=True)
+        self.assertEqual([slot["date"] for slot in slots], [
+            "2026-12-11", "2026-12-12", "2026-12-13", "2026-12-14", "2026-12-15",
+        ])
+        self.assertEqual(len(recommend_open_slots([], ["zhihu"], anchor, 5)), 3)
+
+    def test_nearest_top_count_and_input_order_at_tie(self):
+        records = [{"id": str(i), "_score": 100} for i in range(10, 0, -1)]
+        top, normal, threshold = split_top_group(
+            records, 0.25, rounding="nearest", preserve_input_ties=True
+        )
+        self.assertEqual([record["id"] for record in top], ["10", "9"])
+        self.assertEqual((len(normal), threshold), (8, 100.0))
+        self.assertEqual(len(split_top_group(records, 0.25)[0]), 3)
 
     def test_engagement_rate_units_and_missing_data(self):
         self.assertEqual(engagement_rate(25, 1000), 0.025)

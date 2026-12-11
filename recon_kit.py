@@ -17,7 +17,7 @@ from urllib.parse import urljoin, urlsplit
 from xml.etree import ElementTree as ET
 
 from libs.core.errors import BudgetExceededError, InputInvalidError, SourceUnavailableError
-from libs.core.text import clean_text, fingerprint, format_utc, normalize_url
+from libs.core.text import clean_text, fingerprint, normalize_url
 
 DEFAULT_HEADERS = {
     "User-Agent": (
@@ -77,7 +77,7 @@ def _feed_date(value: str) -> str | None:
             parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
         except ValueError:
             parsed = parsedate_to_datetime(value)
-        return format_utc(parsed) if parsed.tzinfo is not None else None
+        return parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z") if parsed.tzinfo else None
     except (ValueError, TypeError, OverflowError):
         return None
 
