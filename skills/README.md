@@ -8,6 +8,6 @@
 | [`software-implement`](software-implement/SKILL.md) | 实现功能、修复缺陷或重构 | 代码改动、检查结果和验证缺口 |
 | [`software-audit`](software-audit/SKILL.md) | 独立复核 PR、diff、提交或模块 | 有证据的审计发现、审查范围和验证缺口 |
 
-需求不明确时先调用 `grill-me`，把确认过的验收条件交给实现和审计。需求已经明确时可以直接选用对应的 skill。
+默认按需单用：需求明确时直接调用 `software-implement`，无需强行串联多个阶段；仅在存在实质需求歧义时先用 `grill-me`，或在需要独立把关高风险改动时再调用 `software-audit`。
 
 每个子目录是一个可单独引入的 Agent Skill。让客户端从它配置的 skills 目录读取整个子目录。Codex 中可以用 `$grill-me`、`$software-implement` 或 `$software-audit` 显式调用已发现的 skill。
