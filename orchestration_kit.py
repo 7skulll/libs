@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import copy
+import fnmatch
 import heapq
 import pathlib
 import re
@@ -954,6 +955,326 @@ def remove_task_worktree(
     }
 
 
+def detect_branch_overlaps(
+    repo_root: pathlib.Path | str,
+    branches: Sequence[str],
+    *,
+    base_ref: str = "HEAD",
+    timeout_seconds: float = 30.0,
+) -> dict[str, Any]:
+    """只读检查多个并行任务分支相对 ``base_ref`` 的改动文件，识别多分支重叠文件。
+
+    输入：Git 仓库根目录 ``repo_root``、分支/引用列表 ``branches`` 与基准引用 ``base_ref``。
+    输出：``{base_ref, branch_files, overlaps, has_overlaps}``。
+    副作用：只读调用 ``git diff --name-only``。
+    """
+    repo = pathlib.Path(repo_root).expanduser().resolve()
+    if not repo.is_dir():
+        raise InputInvalidError(f"repo_root does not exist: {repo}")
+    cleaned_branches = [_validate_non_empty_str(b, "branches") for b in branches]
+
+    branch_files: dict[str, list[str]] = {}
+    file_to_branches: dict[str, list[str]] = {}
+    for br in cleaned_branches:
+        proc = _run_git(
+            repo,
+            ["diff", "--name-only", f"{base_ref}...{br}"],
+            timeout_seconds=timeout_seconds,
+        )
+        if proc.returncode != 0:
+            raise ContractViolationError(
+                f"git diff --name-only {base_ref}...{br} failed: {proc.stderr.strip()}"
+            )
+        files = sorted({line.strip() for line in proc.stdout.splitlines() if line.strip()})
+        branch_files[br] = files
+        for fpath in files:
+            file_to_branches.setdefault(fpath, []).append(br)
+
+    overlaps = {
+        fpath: sorted(dict.fromkeys(brs))
+        for fpath, brs in sorted(file_to_branches.items())
+        if len(set(brs)) >= 2
+    }
+    return {
+        "base_ref": base_ref,
+        "branch_files": branch_files,
+        "overlaps": overlaps,
+        "has_overlaps": bool(overlaps),
+    }
+
+
+def check_merge_cleanliness(
+    repo_root: pathlib.Path | str,
+    source_ref: str,
+    target_ref: str = "HEAD",
+    *,
+    timeout_seconds: float = 30.0,
+) -> dict[str, Any]:
+    """使用 ``git merge-tree --write-tree`` 只读预检合并是否干净及冲突文件列表。
+
+    不修改工作区、暂存区或任何分支引用（要求 Git >= 2.38）。
+    输出：``{source_ref, target_ref, can_merge_cleanly, tree_oid, conflict_files}``。
+    副作用：只读调用 ``git merge-tree``。
+    """
+    repo = pathlib.Path(repo_root).expanduser().resolve()
+    if not repo.is_dir():
+        raise InputInvalidError(f"repo_root does not exist: {repo}")
+    src = _validate_non_empty_str(source_ref, "source_ref")
+    tgt = _validate_non_empty_str(target_ref, "target_ref")
+
+    proc = _run_git(
+        repo,
+        ["merge-tree", "--write-tree", "--name-only", tgt, src],
+        timeout_seconds=timeout_seconds,
+    )
+    if proc.returncode not in (0, 1):
+        raise ContractViolationError(
+            f"git merge-tree failed (code={proc.returncode}): {proc.stderr.strip()}"
+        )
+
+    lines = proc.stdout.splitlines()
+    tree_oid = lines[0].strip() if lines else None
+    conflict_files: list[str] = []
+    if proc.returncode == 1:
+        for line in lines[1:]:
+            if not line.strip():
+                break
+            conflict_files.append(line.strip())
+
+    return {
+        "source_ref": src,
+        "target_ref": tgt,
+        "can_merge_cleanly": proc.returncode == 0,
+        "tree_oid": tree_oid,
+        "conflict_files": sorted(dict.fromkeys(conflict_files)),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 5. File Ownership Scope Isolation & Long-Running Stall Detection
+# ---------------------------------------------------------------------------
+
+
+def _normalize_scope_path(raw: str) -> str:
+    cleaned = _validate_non_empty_str(raw, "path").replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    cleaned = re.sub(r"/{2,}", "/", cleaned)
+    if cleaned != "/":
+        cleaned = cleaned.rstrip("/")
+    return cleaned
+
+
+def _has_glob(pattern: str) -> bool:
+    return any(ch in pattern for ch in ("*", "?", "["))
+
+
+def _scope_static_prefix(pattern: str) -> str:
+    parts = pattern.split("/")
+    static: list[str] = []
+    for part in parts:
+        if _has_glob(part):
+            break
+        static.append(part)
+    return "/".join(static)
+
+
+def _path_matches_scope(path: str, pattern: str) -> bool:
+    norm_path = _normalize_scope_path(path)
+    norm_pat = _normalize_scope_path(pattern)
+    if norm_path == norm_pat:
+        return True
+    if not _has_glob(norm_pat):
+        return norm_path.startswith(norm_pat + "/")
+    if norm_pat.endswith("/**"):
+        prefix = norm_pat[:-3].rstrip("/")
+        if not prefix or norm_path == prefix or norm_path.startswith(prefix + "/"):
+            return True
+    return fnmatch.fnmatch(norm_path, norm_pat)
+
+
+def _scopes_overlap(pat_a: str, pat_b: str) -> bool:
+    a = _normalize_scope_path(pat_a)
+    b = _normalize_scope_path(pat_b)
+    if _path_matches_scope(a, b) or _path_matches_scope(b, a):
+        return True
+    if _has_glob(a) or _has_glob(b):
+        pa = _scope_static_prefix(a)
+        pb = _scope_static_prefix(b)
+        if not pa or not pb:
+            return True
+        if pa == pb or pa.startswith(pb + "/") or pb.startswith(pa + "/"):
+            if not _has_glob(a):
+                return _path_matches_scope(a, b)
+            if not _has_glob(b):
+                return _path_matches_scope(b, a)
+            return True
+    return False
+
+
+def validate_scope_isolation(task_scopes: dict[str, Sequence[str]]) -> dict[str, Any]:
+    """派单前检查多个并行任务声明的 ``owned_paths`` 是否存在重叠。
+
+    输入：``{task_id: [相对路径/目录/glob 模式, ...]}``。
+    输出：``{is_isolated, conflicts}``，每条冲突含 ``tasks`` 与 ``patterns``。
+    副作用：无（纯计算）。
+    """
+    if not isinstance(task_scopes, dict):
+        raise InputInvalidError("task_scopes must be a dict mapping task_id to path patterns")
+    normalized: dict[str, list[str]] = {}
+    for tid, pats in task_scopes.items():
+        clean_tid = _validate_non_empty_str(tid, "task_id")
+        if isinstance(pats, (str, bytes)) or not isinstance(pats, Sequence):
+            raise InputInvalidError(f"Scope patterns for {clean_tid!r} must be a sequence of strings")
+        normalized[clean_tid] = [_normalize_scope_path(p) for p in pats]
+
+    conflicts: list[dict[str, Any]] = []
+    tids = sorted(normalized)
+    for idx, t1 in enumerate(tids):
+        for t2 in tids[idx + 1 :]:
+            for p1 in normalized[t1]:
+                for p2 in normalized[t2]:
+                    if _scopes_overlap(p1, p2):
+                        conflicts.append({"tasks": [t1, t2], "patterns": [p1, p2]})
+    return {
+        "is_isolated": not conflicts,
+        "conflicts": conflicts,
+    }
+
+
+def verify_worktree_scope(
+    changed_paths: Sequence[str],
+    owned_paths: Sequence[str],
+) -> dict[str, Any]:
+    """校验 Worker 实际改动文件是否全部落在其声明的 ``owned_paths`` 范围内。
+
+    输入：实际改动相对路径列表与允许的路径/目录/glob 模式列表。
+    输出：``{within_scope, in_scope, out_of_scope}``。
+    副作用：无（纯计算）。
+    """
+    if isinstance(owned_paths, (str, bytes)) or not isinstance(owned_paths, Sequence) or not owned_paths:
+        raise InputInvalidError("owned_paths must be a non-empty sequence of scope patterns")
+    norm_owned = [_normalize_scope_path(p) for p in owned_paths]
+    in_scope: list[str] = []
+    out_of_scope: list[str] = []
+    for raw_path in changed_paths:
+        norm_p = _normalize_scope_path(raw_path)
+        if any(_path_matches_scope(norm_p, pat) for pat in norm_owned):
+            in_scope.append(norm_p)
+        else:
+            out_of_scope.append(norm_p)
+    return {
+        "within_scope": not out_of_scope,
+        "in_scope": sorted(dict.fromkeys(in_scope)),
+        "out_of_scope": sorted(dict.fromkeys(out_of_scope)),
+    }
+
+
+def detect_orchestration_stall(
+    ledger_snapshot: dict[str, Any],
+    events: Sequence[dict[str, Any]],
+    *,
+    now: str | datetime | None = None,
+    idle_seconds: float = 900.0,
+    repeat_threshold: int = 3,
+) -> dict[str, Any]:
+    """结合 ``TaskLedger.snapshot()`` 与 ``EventLog.replay()`` 检测编排停滞与重复失败循环。
+
+    识别三类异常信号：
+      1. ``global_deadlock``：仍有未完成任务，但既无 ``in_progress`` 也无 ``ready_tasks``；
+      2. ``task_idle``：某 ``in_progress`` 任务超过 ``idle_seconds`` 无新事件；
+      3. ``repeated_failure_loop``：某任务尾部连续出现 ``repeat_threshold`` 次相同错误指纹。
+
+    副作用：无（纯计算；未提供 ``now`` 时读取当前 UTC 时钟）。
+    """
+    if isinstance(idle_seconds, bool) or not isinstance(idle_seconds, (int, float)) or idle_seconds < 0:
+        raise InputInvalidError(f"idle_seconds must be >= 0, got: {idle_seconds!r}")
+    if isinstance(repeat_threshold, bool) or not isinstance(repeat_threshold, int) or repeat_threshold < 2:
+        raise InputInvalidError(f"repeat_threshold must be an integer >= 2, got: {repeat_threshold!r}")
+
+    now_dt = _resolve_now(now)
+    signals: list[dict[str, Any]] = []
+
+    total = int(ledger_snapshot.get("total_tasks", 0))
+    done_ids = list(ledger_snapshot.get("done") or ())
+    in_progress_ids = list(ledger_snapshot.get("in_progress") or ())
+    ready_ids = list(ledger_snapshot.get("ready_tasks") or ())
+    waiting_ids = list(ledger_snapshot.get("waiting_decision") or ())
+    blocked_ids = list(ledger_snapshot.get("blocked") or ())
+
+    if total > 0 and len(done_ids) < total and not in_progress_ids and not ready_ids:
+        signals.append(
+            {
+                "kind": "global_deadlock",
+                "waiting_decision": waiting_ids,
+                "blocked": blocked_ids,
+            }
+        )
+
+    last_event_by_task: dict[str, tuple[datetime, str]] = {}
+    failure_sigs_by_task: dict[str, list[str]] = {}
+    for ev in events:
+        tid = ev.get("task_id")
+        if not tid:
+            continue
+        tid_str = str(tid)
+        ts_raw = ev.get("timestamp")
+        if ts_raw:
+            ts_dt = parse_as_of(str(ts_raw))
+            prev = last_event_by_task.get(tid_str)
+            if prev is None or ts_dt >= prev[0]:
+                last_event_by_task[tid_str] = (ts_dt, str(ts_raw))
+
+        etype = str(ev.get("event_type", ""))
+        payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+        err_text = payload.get("error") or payload.get("reason")
+        if etype in ("task_failed", "step_failed", "tool_error") or err_text:
+            sig = re.sub(r"\s+", " ", str(err_text or etype)).strip().lower()
+            failure_sigs_by_task.setdefault(tid_str, []).append(sig)
+        elif etype in ("task_completed", "step_succeeded"):
+            failure_sigs_by_task[tid_str] = []
+
+    for tid in sorted(in_progress_ids):
+        last = last_event_by_task.get(tid)
+        if last is None:
+            continue
+        elapsed = (now_dt - last[0]).total_seconds()
+        if elapsed >= float(idle_seconds):
+            signals.append(
+                {
+                    "kind": "task_idle",
+                    "task_id": tid,
+                    "idle_seconds": round(elapsed, 1),
+                    "last_event_at": last[1],
+                }
+            )
+
+    for tid, sigs in sorted(failure_sigs_by_task.items()):
+        if len(sigs) < repeat_threshold:
+            continue
+        tail_sig = sigs[-1]
+        streak = 0
+        for s in reversed(sigs):
+            if s == tail_sig:
+                streak += 1
+            else:
+                break
+        if streak >= repeat_threshold:
+            signals.append(
+                {
+                    "kind": "repeated_failure_loop",
+                    "task_id": tid,
+                    "repeat_count": streak,
+                    "signature": tail_sig,
+                }
+            )
+
+    return {
+        "stalled": bool(signals),
+        "signals": signals,
+    }
+
+
 __all__ = [
     "TASK_STATUSES",
     "WORKER_RESULT_STATUSES",
@@ -970,4 +1291,9 @@ __all__ = [
     "create_task_worktree",
     "inspect_worktree_state",
     "remove_task_worktree",
+    "detect_branch_overlaps",
+    "check_merge_cleanliness",
+    "validate_scope_isolation",
+    "verify_worktree_scope",
+    "detect_orchestration_stall",
 ]

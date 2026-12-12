@@ -14,12 +14,17 @@ from libs.orchestration_kit import (
     TaskLedger,
     build_dispatch_envelope,
     build_worker_result,
+    check_merge_cleanliness,
     create_task_worktree,
+    detect_branch_overlaps,
+    detect_orchestration_stall,
     find_ready_tasks,
     inspect_worktree_state,
     remove_task_worktree,
     step_key,
+    validate_scope_isolation,
     validate_task_dag,
+    verify_worktree_scope,
 )
 
 
@@ -195,6 +200,71 @@ class OrchestrationPureAndStateTests(unittest.TestCase):
             assert fetched is not None
             self.assertEqual(fetched["decision"], "Keep")
 
+    def test_scope_isolation_and_worktree_scope_verification(self) -> None:
+        clean = validate_scope_isolation({
+            "t1": ["metrics/**", "tests/test_metrics.py"],
+            "t2": ["reviews/", "docs/review.md"],
+        })
+        self.assertTrue(clean["is_isolated"])
+        self.assertEqual(clean["conflicts"], [])
+
+        overlapping = validate_scope_isolation({
+            "t1": ["metrics/**"],
+            "t2": ["metrics/engine.py"],
+        })
+        self.assertFalse(overlapping["is_isolated"])
+        self.assertEqual(overlapping["conflicts"][0]["tasks"], ["t1", "t2"])
+
+        check = verify_worktree_scope(
+            ["metrics/engine.py", "metrics/sub/helper.py", "core/io.py"],
+            ["metrics/**"],
+        )
+        self.assertFalse(check["within_scope"])
+        self.assertEqual(check["in_scope"], ["metrics/engine.py", "metrics/sub/helper.py"])
+        self.assertEqual(check["out_of_scope"], ["core/io.py"])
+
+    def test_detect_orchestration_stall_signals(self) -> None:
+        # 1. Global deadlock
+        deadlock = detect_orchestration_stall(
+            {
+                "total_tasks": 2,
+                "done": [],
+                "in_progress": [],
+                "ready_tasks": [],
+                "waiting_decision": ["t1"],
+                "blocked": ["t2"],
+            },
+            [],
+            now="2026-12-12T01:00:00Z",
+        )
+        self.assertTrue(deadlock["stalled"])
+        self.assertEqual(deadlock["signals"][0]["kind"], "global_deadlock")
+
+        # 2. Task idle + repeated failure loop
+        events = [
+            {"task_id": "t1", "event_type": "task_claimed", "timestamp": "2026-12-12T00:00:00Z", "payload": {}},
+            {"task_id": "t1", "event_type": "tool_error", "timestamp": "2026-12-12T00:01:00Z", "payload": {"error": "HTTP 503"}},
+            {"task_id": "t1", "event_type": "tool_error", "timestamp": "2026-12-12T00:02:00Z", "payload": {"error": "HTTP 503"}},
+            {"task_id": "t1", "event_type": "tool_error", "timestamp": "2026-12-12T00:03:00Z", "payload": {"error": "HTTP 503"}},
+        ]
+        stalled = detect_orchestration_stall(
+            {
+                "total_tasks": 2,
+                "done": [],
+                "in_progress": ["t1"],
+                "ready_tasks": [],
+                "waiting_decision": [],
+                "blocked": [],
+            },
+            events,
+            now="2026-12-12T00:30:00Z",
+            idle_seconds=600,
+            repeat_threshold=3,
+        )
+        self.assertTrue(stalled["stalled"])
+        kinds = {s["kind"] for s in stalled["signals"]}
+        self.assertEqual(kinds, {"task_idle", "repeated_failure_loop"})
+
 
 class WorktreeLifecycleTests(unittest.TestCase):
     def _init_repo(self, root: pathlib.Path) -> None:
@@ -251,6 +321,51 @@ class WorktreeLifecycleTests(unittest.TestCase):
             removed = remove_task_worktree(repo, wt_path, delete_branch=True, force=True)
             self.assertTrue(removed["branch_deleted"])
             self.assertFalse(wt_path.exists())
+
+    def test_detect_branch_overlaps_and_check_merge_cleanliness(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = pathlib.Path(td) / "repo"
+            repo.mkdir()
+            self._init_repo(repo)
+
+            wt_a = create_task_worktree(repo, "worker-a", base_ref="main")
+            wt_b = create_task_worktree(repo, "worker-b", base_ref="main")
+            wt_c = create_task_worktree(repo, "worker-c", base_ref="main")
+
+            # worker-a and worker-b both edit README.md on the same line (conflict)
+            (pathlib.Path(wt_a["path"]) / "README.md").write_text("from A\n", encoding="utf-8")
+            subprocess.run(["git", "add", "README.md"], cwd=wt_a["path"], check=True)
+            subprocess.run(["git", "commit", "-m", "Edit A"], cwd=wt_a["path"], check=True, capture_output=True)
+
+            (pathlib.Path(wt_b["path"]) / "README.md").write_text("from B\n", encoding="utf-8")
+            subprocess.run(["git", "add", "README.md"], cwd=wt_b["path"], check=True)
+            subprocess.run(["git", "commit", "-m", "Edit B"], cwd=wt_b["path"], check=True, capture_output=True)
+
+            # worker-c adds a disjoint file (clean merge)
+            (pathlib.Path(wt_c["path"]) / "disjoint.py").write_text("ok = True\n", encoding="utf-8")
+            subprocess.run(["git", "add", "disjoint.py"], cwd=wt_c["path"], check=True)
+            subprocess.run(["git", "commit", "-m", "Add C"], cwd=wt_c["path"], check=True, capture_output=True)
+
+            overlaps = detect_branch_overlaps(
+                repo,
+                [wt_a["branch"], wt_b["branch"], wt_c["branch"]],
+                base_ref="main",
+            )
+            self.assertTrue(overlaps["has_overlaps"])
+            self.assertEqual(
+                overlaps["overlaps"],
+                {"README.md": [wt_a["branch"], wt_b["branch"]]},
+            )
+
+            # Read-only merge preflight: A vs B conflicts on README.md; A vs C is clean
+            conflict_check = check_merge_cleanliness(repo, wt_b["branch"], target_ref=wt_a["branch"])
+            self.assertFalse(conflict_check["can_merge_cleanly"])
+            self.assertEqual(conflict_check["conflict_files"], ["README.md"])
+
+            clean_check = check_merge_cleanliness(repo, wt_c["branch"], target_ref=wt_a["branch"])
+            self.assertTrue(clean_check["can_merge_cleanly"])
+            self.assertEqual(clean_check["conflict_files"], [])
+            self.assertIsNotNone(clean_check["tree_oid"])
 
 
 if __name__ == "__main__":

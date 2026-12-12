@@ -77,7 +77,8 @@
 | 任务 DAG、拓扑调度、跨 Session 账本、租约认领、重试熔断 | `libs.orchestration_kit.validate_task_dag`、`libs.orchestration_kit.TaskLedger` | 编排多 Agent 依赖任务，管理认领租约、超时回收与失败熔断 | [任务 DAG 与租约账本](docs/orchestration.md#任务-dag-与租约账本) |
 | 幂等事件日志、状态推导、步级缓存、崩溃续跑 | `libs.orchestration_kit.EventLog`、`libs.orchestration_kit.StepMemo` | 按 `request_id` 幂等记录事实事件，缓存昂贵步骤结果防重复计费 | [事件日志与步级幂等](docs/orchestration.md#事件日志与步级幂等) |
 | 多 Agent 派单信封、结构化回执、决策门禁 | `libs.orchestration_kit.build_dispatch_envelope`、`libs.orchestration_kit.DecisionStore` | 隔离传递任务目标与客观回执，挂起并裁决人工/协调者决策门禁 | [交接信封与决策门禁](docs/orchestration.md#交接信封与决策门禁) |
-| Git Worktree 隔离、并行分支、工作区洁净检查 | `libs.orchestration_kit.create_task_worktree`、`libs.orchestration_kit.inspect_worktree_state` | 为并行编码 Agent 分配独立 worktree，校验洁净度与相对基线改动 | [Git Worktree 隔离](docs/orchestration.md#git-worktree-隔离) |
+| Git Worktree 隔离、并行分支、合并冲突预检 | `libs.orchestration_kit.create_task_worktree`、`libs.orchestration_kit.check_merge_cleanliness`、`libs.orchestration_kit.detect_branch_overlaps` | 为并行编码 Agent 分配独立 worktree，只读预检多分支重叠与合并冲突 | [Git Worktree 隔离](docs/orchestration.md#git-worktree-隔离) |
+| 文件所有权隔离、越界检查、停滞与死循环检测 | `libs.orchestration_kit.validate_scope_isolation`、`libs.orchestration_kit.verify_worktree_scope`、`libs.orchestration_kit.detect_orchestration_stall` | 派单前防文件范围重叠、交付后验越界，检测死锁与重复失败循环 | [文件所有权与停滞检测](docs/orchestration.md#文件所有权与停滞检测) |
 
 ### 音视频制作
 

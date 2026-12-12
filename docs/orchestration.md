@@ -36,9 +36,19 @@
 
 - `create_task_worktree()` 校验安全 `task_id`（防路径穿越）并创建隔离分支与目录；
 - `inspect_worktree_state()` 只读检查工作区是否干净（staged / unstaged / untracked）、当前 HEAD 及相对 `base_ref` 的变更文件；
-- `remove_task_worktree()` 默认在存在未提交改动时拒绝删除（抛 `ContractViolationError`），显式传入 `force=True` 才强制清理。
+- `remove_task_worktree()` 默认在存在未提交改动时拒绝删除（抛 `ContractViolationError`），显式传入 `force=True` 才强制清理；
+- `detect_branch_overlaps()` 只读找出多个并行分支同时改动到的重叠文件；
+- `check_merge_cleanliness()` 使用 `git merge-tree --write-tree` 只读预检合并冲突（不修改工作区或索引，要求 Git >= 2.38）。
 
-相关入口为 `create_task_worktree`、`inspect_worktree_state`、`remove_task_worktree`。
+相关入口为 `create_task_worktree`、`inspect_worktree_state`、`remove_task_worktree`、`detect_branch_overlaps`、`check_merge_cleanliness`。
+
+## 文件所有权与停滞检测
+
+- `validate_scope_isolation()` 在派单前检查多个并行任务声明的 `owned_paths`（目录/文件/glob）是否互相重叠；
+- `verify_worktree_scope()` 在交付后核对 Worker 实际改动路径是否越界；
+- `detect_orchestration_stall()` 结合 `TaskLedger.snapshot()` 与 `EventLog.replay()`，确定性识别全局死锁（`global_deadlock`）、任务超时停滞（`task_idle`）和连续重复报错循环（`repeated_failure_loop`）。
+
+相关入口为 `validate_scope_isolation`、`verify_worktree_scope`、`detect_orchestration_stall`。
 
 ## 公开接口
 
@@ -52,6 +62,10 @@
 - `create_task_worktree(repo_root, task_id, *, base_ref="HEAD", worktree_root=None, branch_prefix="agent/") -> dict` — 创建任务隔离 worktree 与分支
 - `inspect_worktree_state(worktree_path, *, base_ref=None) -> dict` — 只读检查 worktree 洁净度与相对基线改动
 - `remove_task_worktree(repo_root, worktree_path, *, delete_branch=False, force=False) -> dict` — 安全清理任务 worktree 与可选分支
+- `detect_branch_overlaps(repo_root, branches, *, base_ref="HEAD") -> dict` — 多分支重叠改动文件预警
+- `check_merge_cleanliness(repo_root, source_ref, target_ref="HEAD") -> dict` — 只读合并冲突预检（`git merge-tree`）
+- `validate_scope_isolation(task_scopes) -> dict` / `verify_worktree_scope(changed_paths, owned_paths) -> dict` — 派单前所有权隔离检查与交付后越界校验
+- `detect_orchestration_stall(ledger_snapshot, events, *, now=None, idle_seconds=900.0, repeat_threshold=3) -> dict` — 死锁、任务停滞与重复失败循环检测
 
 ## 组合示例
 
