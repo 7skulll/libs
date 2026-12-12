@@ -44,6 +44,51 @@
 
 相关入口为 `format_srt_timestamp`、`parse_srt_timestamp`、`merge_subtitle_cues`、`generate_srt`、`write_srt`。
 
+## 字幕文件与配音时间线
+
+- `parse_subtitles(raw, *, subtitle_format) -> list[SubtitleCue]` 接受 `srt`、`vtt`、`ass`。条目按文件顺序输出 `start_sec`、`end_sec` 和 `text`，以调用方当前时间线的秒为单位。函数不排序或消除重叠。
+- `read_subtitles(path, *, subtitle_format=None, max_bytes=8_000_000)` 只读取 UTF-8 文件，可从扩展名推断格式。非法文件、内容及非正时长抛 `InputInvalidError`，超读取上限抛 `BudgetExceededError`。
+- SRT 与 WebVTT 保留多行正文和内联标记。WebVTT 的块级样式、区域、注释、标识符和定位设置不进入通用条目。ASS 从 Events 的 Format 和 Dialogue 行提取正文与时间，转换换行转义并去除样式覆盖标签。SRT/WebVTT 转写使用通用条目，无法重建原 ASS 样式。
+- `combine_bilingual_cues(cues, translations, *, translation_first=False)` 逐条按输入顺序匹配已提供的译文，时间沿用原条目。条数不同或译文为空抛 `InputInvalidError`。`schedule_subtitle_cues(texts, durations_sec, *, start_sec=0.0, gap_sec=0.0)` 按各段的正时长和非负间隙累计开始与结束时间，返回可直接序列化的条目。
+- `generate_webvtt(cues) -> str` 以毫秒精度生成 WebVTT。条目起点必须非降序，取整后时长大于零，正文内部无空行。`write_webvtt(cues, output_path) -> Path` 执行相同校验并原子写入 UTF-8 文件。在这个写入接口调用前可用现有的 `merge_subtitle_cues` 归整混乱或重叠的时间轴。
+
+```python
+from libs.media_kit import combine_bilingual_cues, parse_subtitles, generate_webvtt
+
+original = parse_subtitles("1\n00:00:00,100 --> 00:00:01,500\n你好", subtitle_format="srt")
+bilingual = combine_bilingual_cues(original, ["Hello"])
+assert "你好\nHello" in generate_webvtt(bilingual)
+```
+
+## 声音处理
+
+- `AudioTrack(path, start_sec=0.0, gain=1.0, loop=False)` 指定文件、输出时间线偏移、线性振幅倍率和循环开关。`AudioDucking(background_track, trigger_track, threshold=0.03, ratio=8.0, attack_ms=20.0, release_ms=300.0)` 用一条音轨的信号压低另一条，索引从 0 开始，阈值为线性振幅，时间常数以毫秒计。
+- `mix_audio_tracks(tracks, output_path, *, duration_sec, sample_rate=48000, channels=2, ducking=None, fade_out_sec=0.0, timeout_seconds=120.0, ffmpeg_bin="ffmpeg") -> Path` 取每个文件第一条音轨，偏移及持续时间取整到采样点，短轨补静音，按线性增益叠加。总线可以淡出，音量归一化由调用方决定。整数音频输出在混合振幅过大时可能削波。
+- `concatenate_audio(inputs, output_path, *, sample_rate=48000, channels=2, timeout_seconds=120.0, ffmpeg_bin="ffmpeg") -> Path` 按输入顺序将第一条音轨统一采样率和声道后拼接。采样率支持 8000 至 192000 Hz，声道数支持 1 或 2。
+- `change_audio_tempo(input_path, output_path, *, factor, timeout_seconds=120.0, ffmpeg_bin="ffmpeg") -> Path` 对第一条音轨应用 0.125 至 8 倍的保音高变速。具体采样点数受 FFmpeg 滤镜和编码器延迟影响。
+- 音频写出读取本地文件并执行一次 FFmpeg 命令，输出编解码器由文件扩展名与当前 FFmpeg 构建决定。WAV 用于需要核对采样点数量的交付。临时文件写在目标同目录，成功时原子替换目标。缺工具抛 `SourceUnavailableError`，超时抛 `BudgetExceededError`，未产出可写结果抛 `ContractViolationError`，非法参数和缺失输入抛 `InputInvalidError`。默认没有重试。
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from wave import open as open_wav
+
+from libs.media_kit import AudioTrack, mix_audio_tracks, synthesize_pulse_wav
+
+with TemporaryDirectory() as temp:
+    voice = Path(temp) / "pulse.wav"
+    synthesize_pulse_wav(voice, duration_sec=1.0)
+    output = mix_audio_tracks([AudioTrack(voice, start_sec=0.25)],
+                              Path(temp) / "mix.wav", duration_sec=2, channels=1)
+    with open_wav(str(output), "rb") as audio:
+        assert audio.getnframes() == 96_000
+```
+
+## 色键合成
+
+- `composite_chroma_key(foreground_path, background_path, output_path, *, width, height, background_is_still=False, color="00ff00", similarity=0.15, blend=0.05, timeout_seconds=120.0, ffmpeg_bin="ffmpeg") -> Path` 接受本地前景视频、背景图像或视频以及显式目标画幅。静止图片请指定 `background_is_still=True`。目标宽高是正偶数像素，色键颜色是六位 RGB 十六进制，容差范围为 0.01 至 1，边缘混合范围为 0 至 1。
+- 背景等比放大后从中心裁切并循环，前景在画幅内等比居中。输出以背景帧率为准，结束时间由前景视频流决定，保留前景第一条音轨并按视频时长补齐或截断。保存为 H.264/AAC MP4，依赖具备相应编码器及滤镜的 FFmpeg。资源与原子替换规则同[声音处理](#声音处理)。
+
 ## 时间线预检
 
 渲染前检查输入片段的区间、素材字段、镜头重复和静态画面风险。评分适合为项目提供诊断和后续人工检查的线索。
@@ -61,6 +106,9 @@
 - `trim_media(input_path, output_path, *, start_sec, end_sec, reencode=True, profile=None, target_lufs=None) -> Path` / `normalize_audio_loudness(input_path, output_path, *, target_lufs=-14.0) -> Path` — 无状态精确裁剪与响度归一化导出（原子落盘，依赖系统 `ffmpeg`）
 - `synthesize_pulse_wav(output_path, *, bpm=120.0, duration_sec=6.0) -> dict` / `detect_beats(file_path) -> dict` / `find_high_energy_offset(file_path, window_sec) -> dict` / `compute_beat_alignment(beat_time_sec, target_cut_frames, *, fps=24) -> dict` — 离线脉冲音轨生成、拍点检测、高能起播偏移与帧级卡点对齐
 - `format_srt_timestamp / parse_srt_timestamp / merge_subtitle_cues / generate_srt / write_srt` — 字幕时间轴防重叠归整与 SRT 原子读写
+- `SubtitleCue / parse_subtitles / read_subtitles / combine_bilingual_cues / schedule_subtitle_cues / generate_webvtt / write_webvtt` — [字幕文件与配音时间线](#字幕文件与配音时间线)
+- `AudioTrack / AudioDucking / mix_audio_tracks / concatenate_audio / change_audio_tempo` — [声音处理](#声音处理)
+- `composite_chroma_key` — [色键合成](#色键合成)
 - `validate_timeline_cuts / score_slideshow_risk / check_shot_variation` — 渲染前静态规则校验（区间合法性、幻灯片风险评分、连续镜头单调性检查）
 
 ## 组合示例

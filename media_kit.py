@@ -7,12 +7,15 @@
 4. 抽帧、场景切点、静音/音量、黑场、EBU R128 响度测量与成片回读（依赖系统 ``ffmpeg`` / ``ffprobe``）
 5. 无状态精确裁剪与响度归一化导出（原子落盘）
 6. 音频拍点检测、高能起播偏移、卡点对齐与离线脉冲测试音轨生成
-7. 字幕时间轴归整与 SRT 原子读写
+7. 字幕文件解析、双语与配音时间线、SRT/WebVTT 原子写入
 8. 剪辑前静态规则校验（时间区间/缺失检查、幻灯片风险评分、镜头多样性检查）
+9. 定长混音、音频拼接与变速、色键合成（依赖系统 FFmpeg）
 """
 from __future__ import annotations
 
 import array
+from collections.abc import Sequence
+from dataclasses import dataclass
 from fractions import Fraction
 import hashlib
 import json
@@ -27,12 +30,20 @@ import tempfile
 import wave
 from typing import Any
 
+from libs._subtitles import (
+    SubtitleCue as SubtitleCue,
+    combine_bilingual_cues as combine_bilingual_cues,
+    parse_subtitles as parse_subtitles,
+    read_subtitles as read_subtitles,
+    schedule_subtitle_cues as schedule_subtitle_cues,
+)
 from libs.core.errors import (
     BudgetExceededError,
     ContractViolationError,
     InputInvalidError,
     SourceUnavailableError,
 )
+from libs.core.io import write_text
 
 DEFAULT_FPS = 24
 DEFAULT_LOUDNESS_LUFS = -14.0
@@ -1221,6 +1232,202 @@ def normalize_audio_loudness(
         raise
 
 
+@dataclass(frozen=True)
+class AudioTrack:
+    """待混音的文件、在输出时间线的起点（秒）、线性增益及是否循环。"""
+
+    path: pathlib.Path | str
+    start_sec: float = 0.0
+    gain: float = 1.0
+    loop: bool = False
+
+
+@dataclass(frozen=True)
+class AudioDucking:
+    """用 trigger_track 压低 background_track，索引从 0 开始。"""
+
+    background_track: int
+    trigger_track: int
+    threshold: float = 0.03
+    ratio: float = 8.0
+    attack_ms: float = 20.0
+    release_ms: float = 300.0
+
+
+def _bounded_number(name: str, value: float, low: float, high: float = math.inf) -> float:
+    if type(value) not in (int, float) or not math.isfinite(value) or not low <= value <= high:
+        raise InputInvalidError(f"{name} must be finite and in [{low}, {high}]")
+    return float(value)
+
+
+def _audio_format(sample_rate: int, channels: int) -> str:
+    if type(sample_rate) is not int or not 8_000 <= sample_rate <= 192_000:
+        raise InputInvalidError("sample_rate must be an integer in [8000, 192000]")
+    if type(channels) is not int or channels not in (1, 2):
+        raise InputInvalidError("channels must be 1 or 2")
+    layout = "mono" if channels == 1 else "stereo"
+    return f"aresample={sample_rate},aformat=sample_fmts=fltp:channel_layouts={layout}"
+
+
+def _export_media(
+    args: list[str], output_path: pathlib.Path | str, *, timeout_seconds: float, ffmpeg_bin: str,
+) -> pathlib.Path:
+    if _bounded_number("timeout_seconds", timeout_seconds, 0) == 0:
+        raise InputInvalidError("timeout_seconds must be positive")
+    out = pathlib.Path(output_path).expanduser().absolute()
+    if not out.suffix:
+        raise InputInvalidError("output_path must have a container extension")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=f".{out.stem}.", suffix=out.suffix, dir=out.parent)
+    os.close(fd)
+    tmp = pathlib.Path(name)
+    try:
+        proc = _run_media_cmd(
+            [ffmpeg_bin, "-nostdin", "-v", "error", "-y", *args, str(tmp)],
+            timeout_seconds=timeout_seconds,
+        )
+        if proc.returncode or not tmp.stat().st_size:
+            raise ContractViolationError(f"ffmpeg export failed ({out.name}): {proc.stderr.strip() or proc.returncode}")
+        os.replace(tmp, out)
+        return out
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def mix_audio_tracks(
+    tracks: Sequence[AudioTrack], output_path: pathlib.Path | str, *,
+    duration_sec: float, sample_rate: int = 48_000, channels: int = 2,
+    ducking: AudioDucking | None = None, fade_out_sec: float = 0.0,
+    timeout_seconds: float = 120.0, ffmpeg_bin: str = "ffmpeg",
+) -> pathlib.Path:
+    """将各文件的第一条音轨按指定起点混成定长音频，使用 FFmpeg 原子替换输出。
+
+    起点及输出长度四舍五入到样本。非循环轨尾部补静音，混音不自动归一化。
+    """
+    audio_format = _audio_format(sample_rate, channels)
+    duration_sec = _bounded_number("duration_sec", duration_sec, 1 / sample_rate)
+    total_samples = round(duration_sec * sample_rate)
+    fade = round(_bounded_number("fade_out_sec", fade_out_sec, 0, duration_sec) * sample_rate)
+    if not tracks:
+        raise InputInvalidError("at least one audio track is required")
+
+    args: list[str] = []
+    filters: list[str] = []
+    labels: list[str] = []
+    for index, track in enumerate(tracks):
+        if not isinstance(track, AudioTrack):
+            raise InputInvalidError(f"track {index} must be an AudioTrack")
+        start = _bounded_number(f"track {index} start_sec", track.start_sec, 0, duration_sec)
+        delay = round(start * sample_rate)
+        if delay >= total_samples:
+            raise InputInvalidError(f"track {index} must start before the end of the mix")
+        gain = _bounded_number(f"track {index} gain", track.gain, 0)
+        if track.loop:
+            args += ["-stream_loop", "-1"]
+        args += ["-i", str(_require_media_file(track.path))]
+        label = f"[track{index}]"
+        filters.append(f"[{index}:a:0]{audio_format},asetpts=N/SR/TB,volume={gain},"
+                       f"adelay={delay}S:all=1,apad=whole_len={total_samples},"
+                       f"atrim=end_sample={total_samples}{label}")
+        labels.append(label)
+
+    if ducking is not None:
+        background, trigger = ducking.background_track, ducking.trigger_track
+        if (
+            any(type(index) is not int or not 0 <= index < len(tracks) for index in (background, trigger))
+            or background == trigger
+        ):
+            raise InputInvalidError("ducking requires two distinct valid track indices")
+        threshold = _bounded_number("ducking threshold", ducking.threshold, 0.00097563, 1)
+        ratio = _bounded_number("ducking ratio", ducking.ratio, 1, 20)
+        attack = _bounded_number("ducking attack_ms", ducking.attack_ms, 0.01, 2000)
+        release = _bounded_number("ducking release_ms", ducking.release_ms, 0.01, 9000)
+        filters.append(f"{labels[trigger]}asplit=2[trigger_out][control]")
+        filters.append(f"{labels[background]}[control]sidechaincompress="
+                       f"threshold={threshold}:ratio={ratio}:attack={attack}:release={release}[ducked]")
+        labels[trigger], labels[background] = "[trigger_out]", "[ducked]"
+
+    mix = f"amix=inputs={len(labels)}:normalize=0" if len(labels) > 1 else "anull"
+    if fade:
+        mix += f",afade=t=out:ss={total_samples - fade}:ns={fade}"
+    filters.append(f"{''.join(labels)}{mix}[audio]")
+    args += ["-filter_complex", ";".join(filters), "-map", "[audio]", "-map_metadata", "-1"]
+    return _export_media(args, output_path, timeout_seconds=timeout_seconds, ffmpeg_bin=ffmpeg_bin)
+
+
+def concatenate_audio(
+    inputs: Sequence[pathlib.Path | str], output_path: pathlib.Path | str, *,
+    sample_rate: int = 48_000, channels: int = 2,
+    timeout_seconds: float = 120.0, ffmpeg_bin: str = "ffmpeg",
+) -> pathlib.Path:
+    """按调用顺序拼接各文件第一条音轨，统一采样率和声道并原子替换输出。"""
+    if not inputs or isinstance(inputs, (str, bytes)):
+        raise InputInvalidError("inputs must contain at least one audio path")
+    audio_format = _audio_format(sample_rate, channels)
+    args: list[str] = []
+    filters = []
+    labels = []
+    for index, path in enumerate(inputs):
+        args += ["-i", str(_require_media_file(path))]
+        label = f"[part{index}]"
+        filters.append(f"[{index}:a:0]{audio_format},asetpts=N/SR/TB{label}")
+        labels.append(label)
+    filters.append(f"{''.join(labels)}concat=n={len(labels)}:v=0:a=1[audio]")
+    args += ["-filter_complex", ";".join(filters), "-map", "[audio]", "-map_metadata", "-1"]
+    return _export_media(args, output_path, timeout_seconds=timeout_seconds, ffmpeg_bin=ffmpeg_bin)
+
+
+def change_audio_tempo(
+    input_path: pathlib.Path | str, output_path: pathlib.Path | str, *, factor: float,
+    timeout_seconds: float = 120.0, ffmpeg_bin: str = "ffmpeg",
+) -> pathlib.Path:
+    """以 [0.125, 8] 倍处理第一条音轨，使用 atempo 滤镜保留音高。"""
+    factor = _bounded_number("factor", factor, 0.125, 8)
+    filters = []
+    while factor > 2:
+        filters.append("atempo=2")
+        factor /= 2
+    while factor < 0.5:
+        filters.append("atempo=0.5")
+        factor *= 2
+    filters.append(f"atempo={factor}")
+    args = ["-i", str(_require_media_file(input_path)), "-map", "0:a:0",
+            "-af", ",".join(filters), "-map_metadata", "-1"]
+    return _export_media(args, output_path, timeout_seconds=timeout_seconds, ffmpeg_bin=ffmpeg_bin)
+
+
+def composite_chroma_key(
+    foreground_path: pathlib.Path | str, background_path: pathlib.Path | str,
+    output_path: pathlib.Path | str, *, width: int, height: int,
+    background_is_still: bool = False, color: str = "00ff00",
+    similarity: float = 0.15, blend: float = 0.05,
+    timeout_seconds: float = 120.0, ffmpeg_bin: str = "ffmpeg",
+) -> pathlib.Path:
+    """色键前景覆盖在居中填满画幅的循环背景上，输出 H.264/AAC MP4。"""
+    if any(type(side) is not int or side < 2 or side % 2 for side in (width, height)):
+        raise InputInvalidError("width and height must be positive, even pixel counts")
+    if not isinstance(color, str) or not re.fullmatch(r"[a-fA-F0-9]{6}", color):
+        raise InputInvalidError("color must be a six-digit RGB hex string")
+    if pathlib.Path(output_path).suffix.lower() != ".mp4":
+        raise InputInvalidError("chroma key output requires an .mp4 path")
+    similarity = _bounded_number("similarity", similarity, 0.01, 1)
+    blend = _bounded_number("blend", blend, 0, 1)
+    fg = _require_media_file(foreground_path)
+    bg = _require_media_file(background_path)
+    loop = ["-loop", "1"] if background_is_still else ["-stream_loop", "-1"]
+    graph = (
+        f"[1:v:0]setpts=PTS-STARTPTS,scale={width}:{height}:force_original_aspect_ratio=increase,"
+        f"crop={width}:{height},setsar=1[bg];"
+        f"[0:v:0]setpts=PTS-STARTPTS,scale={width}:{height}:force_original_aspect_ratio=decrease,"
+        f"setsar=1,chromakey=0x{color}:{similarity}:{blend}[fg];"
+        "[bg][fg]overlay=(W-w)/2:(H-h)/2:shortest=1[video]"
+    )
+    args = ["-i", str(fg), *loop, "-i", str(bg), "-filter_complex", graph,
+            "-map", "[video]", "-map", "0:a:0?", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-af", "apad", "-shortest", "-map_metadata", "-1", "-f", "mp4"]
+    return _export_media(args, output_path, timeout_seconds=timeout_seconds, ffmpeg_bin=ffmpeg_bin)
+
+
 # ---------------------------------------------------------------------------
 # 6. Beat Detection, Energy Offset & Beat Alignment
 # ---------------------------------------------------------------------------
@@ -1673,6 +1880,35 @@ def write_srt(cues: list[dict[str, Any]], output_path: pathlib.Path | str) -> pa
             os.unlink(tmp_name)
         raise
     return out
+
+
+def generate_webvtt(cues: Sequence[SubtitleCue]) -> str:
+    """生成 WebVTT 时间线文本。条目按起点升序，时间四舍五入至毫秒。"""
+    blocks = ["WEBVTT"]
+    previous_start = -1.0
+    for index, cue in enumerate(cues, 1):
+        start = _bounded_number(f"cue {index} start_sec", cue["start_sec"], 0)
+        end = _bounded_number(f"cue {index} end_sec", cue["end_sec"], start)
+        if start < previous_start or round(end * 1000) <= round(start * 1000):
+            raise InputInvalidError(f"invalid WebVTT interval at cue {index}")
+        text = cue["text"]
+        if not isinstance(text, str) or "-->" in text:
+            raise InputInvalidError(f"invalid WebVTT text at cue {index}")
+        lines = text.splitlines()
+        if not lines or any(not line.strip() for line in lines):
+            raise InputInvalidError(f"WebVTT cue {index} cannot contain blank lines")
+        start_tc = format_srt_timestamp(start).replace(",", ".")
+        end_tc = format_srt_timestamp(end).replace(",", ".")
+        blocks.append(f"{start_tc} --> {end_tc}\n" + "\n".join(lines))
+        previous_start = start
+    return "\n\n".join(blocks) + "\n\n"
+
+
+def write_webvtt(
+    cues: Sequence[SubtitleCue], output_path: pathlib.Path | str,
+) -> pathlib.Path:
+    """生成 WebVTT 并通过公共文本写入原子落盘。"""
+    return write_text(pathlib.Path(output_path).expanduser().absolute(), generate_webvtt(cues))
 
 
 # ---------------------------------------------------------------------------

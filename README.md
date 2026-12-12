@@ -81,6 +81,20 @@
 | 音乐卡点、拍点检测、最佳起播偏移 | `libs.media_kit.synthesize_pulse_wav`、`libs.media_kit.detect_beats` | 计算拍点、起播偏移和卡点 | [卡点与起播](docs/media.md#卡点与起播) |
 | 字幕重叠、SRT、时间轴字幕 | `libs.media_kit.format_srt_timestamp`、`libs.media_kit.parse_srt_timestamp` | 合并重叠字幕并生成 SRT | [字幕整理](docs/media.md#字幕整理) |
 | 时间线预检、分镜重复、幻灯片风险 | `libs.media_kit.validate_timeline_cuts`、`libs.media_kit.score_slideshow_risk` | 渲染前检查片段区间与镜头变化 | [时间线预检](docs/media.md#时间线预检) |
+| 完整字幕文件、WebVTT、ASS、双语字幕、按录音时长排字幕 | `libs.media_kit.parse_subtitles`、`libs.media_kit.combine_bilingual_cues`、`libs.media_kit.schedule_subtitle_cues` | 读取与转换字幕内容，并按素材时间组装字幕 | [字幕文件与配音时间线](docs/media.md#字幕文件与配音时间线) |
+| 多轨混音、BGM 闪避、音轨拼接、保音高变速 | `libs.media_kit.mix_audio_tracks`、`libs.media_kit.concatenate_audio`、`libs.media_kit.change_audio_tempo` | 按明确时间线处理本地音轨 | [声音处理](docs/media.md#声音处理) |
+| 色键、绿幕合成、背景替换 | `libs.media_kit.composite_chroma_key` | 将指定颜色变透明并合成到图像或视频背景 | [色键合成](docs/media.md#色键合成) |
+
+### 图像、文档与文字制作
+
+| 任务词 | 公开入口 | 适用场景 | 领域说明 |
+| --- | --- | --- | --- |
+| 画幅、裁切框、焦点、补边 | `libs.image_kit.plan_image_fit` | 计算图像或视频的等比适配几何 | [画幅适配](docs/image.md#画幅适配) |
+| 图片压缩、字节上限、JPEG、WebP | `libs.image_kit.encode_image_to_limit` | 为单图选择达标的编码质量 | [限额编码](docs/image.md#限额编码) |
+| 卡片文字溢出、字体、字号 | `libs.image_kit.fit_text_in_box` | 用给定字体测量并寻找可容纳字幕或排版文字的字号 | [文字适配](docs/image.md#文字适配) |
+| PDF 截图、PDF 页面、坐标裁图 | `libs.document_kit.render_pdf_region` | 将指定页或矩形区域渲染成 PNG | [PDF 区域渲染](docs/document.md#pdf-区域渲染) |
+| Markdown 大纲、标题树、列表层级 | `libs.document_kit.parse_markdown_outline` | 提取文档结构供导图、导航或后续渲染使用 | [Markdown 大纲](docs/document.md#markdown-大纲) |
+| 字数、中英混排、文案长度 | `libs.content_kit.count_text`、`libs.content_kit.check_text_length` | 统计指定口径并校验长度区间 | [文字计数与检查](docs/content.md#中英混排计数) |
 
 ## 引入与运行
 
@@ -88,6 +102,12 @@
 
 ```bash
 python3 -m pip install -e /path/to/libs-checkout
+```
+
+图像编码和字体测量、PDF 渲染、Markdown 大纲分别使用可选依赖组 `image`、`pdf`、`outline`。按需在安装路径后追加依赖组，或在直接使用源码的环境中安装相应依赖。音视频写出需要 PATH 中的 FFmpeg，或由调用方传入二进制路径。
+
+```bash
+python3 -m pip install -e '/path/to/libs-checkout[image,pdf,outline]'
 ```
 
 安装后可从独立项目目录验证导入和调用。可编辑安装会使用检出中的源码。
@@ -117,3 +137,6 @@ git -C libs checkout --detach '<commit-sha>'
 - `libs.audit_kit` [代码审计领域说明](docs/audit.md)
 - `libs.guard_kit` [Agent 运行安全领域说明](docs/guard.md)
 - `libs.media_kit` [音视频制作领域说明](docs/media.md)
+- `libs.image_kit` [图像制作领域说明](docs/image.md)
+- `libs.document_kit` [文档制作领域说明](docs/document.md)
+- `libs.content_kit` [内容制作领域说明](docs/content.md)

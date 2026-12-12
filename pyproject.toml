@@ -11,6 +11,11 @@ dependencies = [
     "jsonschema>=4.20,<5",
 ]
 
+[project.optional-dependencies]
+image = ["Pillow>=10,<13"]
+pdf = ["PyMuPDF>=1.24.3,<2"]
+outline = ["markdown-it-py>=3,<5"]
+
 [tool.setuptools]
 packages = ["libs", "libs.core"]
 
