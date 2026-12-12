@@ -25,9 +25,12 @@ from libs.core.text import (
     fingerprint,
     format_utc,
     host_identity,
+    in_time_window,
     is_placeholder,
     normalize_url,
     parse_as_of,
+    parse_datetime_to_utc,
+    resolve_time_window,
 )
 
 __all__ = [
@@ -52,6 +55,9 @@ __all__ = [
     "is_placeholder",
     "clean_text",
     "parse_as_of",
+    "parse_datetime_to_utc",
+    "resolve_time_window",
+    "in_time_window",
     "format_utc",
     "normalize_url",
     "canonical_link_key",

@@ -16,7 +16,7 @@
 |---|---|---|---|
 | 读写 JSON、原子写文本、追加 JSONL | `libs.core.read_json`、`libs.core.write_json`、`libs.core.write_text` | 读取 JSON，原子写入 JSON 或文本，追加和读取 JSONL | [结构化读写](docs/core.md#结构化读写) |
 | 校验 Schema、错误类型 | `libs.core.validate_json_schema`、`libs.core.InputInvalidError` | 校验数据结构并定位字段错误 | [结构校验与异常](docs/core.md#结构校验与异常) |
-| 清理标题、解析 UTC 时间、移除追踪参数、链接指纹 | `libs.core.clean_text`、`libs.core.parse_as_of` | 清洗文本、对齐时间锚点、规范化链接和生成指纹 | [文本时间与链接](docs/core.md#文本时间与链接) |
+| 清理标题、解析 UTC 时间、本地时区、半开时间窗口、链接指纹 | `libs.core.clean_text`、`libs.core.parse_datetime_to_utc`、`libs.core.in_time_window` | 清洗文本、按显式时区转 UTC、判断 `[start, end)` 窗口、规范化链接和生成指纹 | [文本时间与链接](docs/core.md#文本时间与链接) |
 | 复用中间产物、缓存键、容量淘汰 | `libs.core.cache_key`、`libs.core.ContentCache` | 按确定性键保存、查找和淘汰中间产物 | [内容缓存](docs/core.md#内容缓存) |
 | 预留调用费用、结算用量、释放预算 | `libs.core.BudgetLedger`、`libs.core.BudgetExceededError` | 跟踪调用费用的预留、结算与取消 | [预算账本](docs/core.md#预算账本) |
 
@@ -50,6 +50,7 @@
 | 互动打分、爆款分组、Top N% | `libs.review_kit.engagement_score`、`libs.review_kit.split_top_group` | 计算互动分并划分高表现与普通组 | [评分与分组](docs/review.md#评分与分组) |
 | 互动率、曝光或触达基数 | `libs.review_kit.engagement_rate` | 使用指定分母计算互动比例或百分数 | [评分与分组](docs/review.md#评分与分组) |
 | 维度 Lift、复盘归因、画像增量 | `libs.review_kit.dimension_lift_table`、`libs.review_kit.extract_profile_deltas` | 对比各维度表现并提取画像信号 | [维度对比与画像](docs/review.md#维度对比与画像) |
+| 观察窗口快照、D1/D7 成熟度对齐、累计回撤检测 | `libs.review_kit.select_cohort_snapshot`、`libs.review_kit.compute_cumulative_deltas` | 在目标容差窗口内择优匹配快照，计算累计增量并检测指标回撤 | [快照窗口与回撤检测](docs/review.md#快照窗口与回撤检测) |
 
 ### 代码审计
 

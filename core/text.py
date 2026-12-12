@@ -7,8 +7,16 @@ import re
 import urllib.parse
 from datetime import datetime, timezone
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from libs.core.errors import InputInvalidError
+
+_COMMON_DATETIME_FORMATS = (
+    "%Y-%m-%d %H:%M:%S",
+    "%Y/%m/%d %H:%M:%S",
+    "%Y-%m-%d %H:%M",
+    "%Y/%m/%d %H:%M",
+)
 
 PLACEHOLDERS = {"", "暂无", "无", "N/A", "n/a", "NA", "TODO", "-", "--", "null", "None"}
 BOILERPLATE_TEXTS = {"点击查看原文>", "点击查看原文", "查看全文", "阅读原文"}
@@ -132,6 +140,99 @@ def parse_as_of(as_of: str | None) -> datetime:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc)
+
+
+def _load_timezone(tz_name: str) -> ZoneInfo:
+    if not isinstance(tz_name, str) or not tz_name.strip():
+        raise InputInvalidError(f"Timezone name must be a non-empty string, got: {tz_name!r}")
+    try:
+        return ZoneInfo(tz_name.strip())
+    except ZoneInfoNotFoundError as exc:
+        raise InputInvalidError(f"Invalid IANA timezone: {tz_name!r}") from exc
+
+
+def parse_datetime_to_utc(
+    raw: str | datetime,
+    *,
+    default_tz: str | None = None,
+) -> datetime:
+    """解析带时区或本地时间字符串/datetime 为 UTC datetime。
+
+    输入：ISO-8601 字符串（支持 ``Z``、日期 ``YYYY-MM-DD`` 及常见 ``YYYY-MM-DD HH:MM[:SS]`` /
+    ``YYYY/MM/DD HH:MM[:SS]``）或 ``datetime`` 对象。
+    若输入不含时区信息（naive），必须提供 ``default_tz``（IANA 时区名，如 ``Asia/Shanghai``），
+    不会静默按 UTC 或本机时区解释；缺失或非法时抛出 ``InputInvalidError``。
+    输出：``tzinfo=timezone.utc`` 的 ``datetime``。
+    副作用：无（纯计算）。
+    """
+    dt: datetime | None = None
+    if isinstance(raw, datetime):
+        dt = raw
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            raise InputInvalidError("Datetime string must not be empty")
+        iso_candidate = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+        try:
+            dt = datetime.fromisoformat(iso_candidate)
+        except ValueError:
+            for fmt in _COMMON_DATETIME_FORMATS:
+                try:
+                    dt = datetime.strptime(text, fmt)
+                    break
+                except ValueError:
+                    continue
+    else:
+        raise InputInvalidError(f"Expected datetime or ISO string, got: {type(raw).__name__}")
+
+    if dt is None:
+        raise InputInvalidError(f"Unparseable datetime: {raw!r}")
+
+    if dt.tzinfo is None:
+        if not default_tz:
+            raise InputInvalidError(f"Naive datetime {raw!r} requires explicit default_tz")
+        dt = dt.replace(tzinfo=_load_timezone(default_tz))
+    return dt.astimezone(timezone.utc)
+
+
+def resolve_time_window(
+    start: str | datetime,
+    end: str | datetime,
+    *,
+    tz: str = "UTC",
+) -> tuple[datetime, datetime]:
+    """将业务时区下的半开周期 ``[start, end)`` 转为 UTC 起止边界。
+
+    输入：起止时间（无时区时按 ``tz`` 解释；自带时区时直接换算为 UTC）及 IANA 时区 ``tz``。
+    输出：``(start_utc, end_utc)`` 二元组；当 ``start_utc > end_utc`` 时抛出 ``InputInvalidError``。
+    副作用：无（纯计算）。
+    """
+    _load_timezone(tz)
+    start_utc = parse_datetime_to_utc(start, default_tz=tz)
+    end_utc = parse_datetime_to_utc(end, default_tz=tz)
+    if start_utc > end_utc:
+        raise InputInvalidError(
+            f"Time window start must be <= end, got start={format_utc(start_utc)}, end={format_utc(end_utc)}"
+        )
+    return start_utc, end_utc
+
+
+def in_time_window(
+    ts: str | datetime,
+    start: str | datetime,
+    end: str | datetime,
+    *,
+    tz: str = "UTC",
+) -> bool:
+    """判断时间点 ``ts`` 是否落在时区 ``tz`` 对应的半开区间 ``[start, end)`` 内。
+
+    输入：目标时间 ``ts`` 与窗口边界 ``start``、``end``；无时区的输入统一按 ``tz`` 解释。
+    输出：满足 ``start_utc <= ts_utc < end_utc`` 返回 ``True``，否则返回 ``False``。
+    副作用：无（纯计算）。
+    """
+    start_utc, end_utc = resolve_time_window(start, end, tz=tz)
+    ts_utc = parse_datetime_to_utc(ts, default_tz=tz)
+    return start_utc <= ts_utc < end_utc
 
 
 def normalize_url(url: Any) -> str:

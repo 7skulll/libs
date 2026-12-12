@@ -4,7 +4,13 @@ from datetime import date
 from libs.core.errors import BudgetExceededError, InputInvalidError
 from libs.draft_kit import recommend_open_slots
 from libs.recon_kit import parse_feed
-from libs.review_kit import dimension_lift_table, engagement_rate, split_top_group
+from libs.review_kit import (
+    compute_cumulative_deltas,
+    dimension_lift_table,
+    engagement_rate,
+    select_cohort_snapshot,
+    split_top_group,
+)
 
 
 class FeedTests(unittest.TestCase):
@@ -110,3 +116,99 @@ class PlanningAndReviewTests(unittest.TestCase):
         records.append({"id": "p2", "_score": 30, "tags": ["A"]})
         row, = dimension_lift_table(records, ["tags"], {"p1"})
         self.assertEqual((row["sample_size"], row["top_hit_count"], row["mean_score"]), (2, 1, 20))
+
+    def test_compute_cumulative_deltas_detects_rollbacks_and_groups_series(self):
+        snapshots = [
+            {
+                "snapshot_id": "s2",
+                "source": "api",
+                "observed_at": "2026-12-02T00:00:00Z",
+                "metrics": {"views": 150, "likes": 12},
+            },
+            {
+                "snapshot_id": "s1",
+                "source": "api",
+                "observed_at": "2026-12-01T00:00:00Z",
+                "metrics": {"views": 100, "likes": 15},
+            },
+            {
+                "snapshot_id": "s3",
+                "source": "csv",
+                "observed_at": "2026-12-01T00:00:00Z",
+                "metrics": {"views": 80, "likes": None},
+            },
+            {
+                "snapshot_id": "s4",
+                "source": "csv",
+                "observed_at": "2026-12-02T00:00:00Z",
+                "metrics": {"views": 120, "likes": 10},
+            },
+        ]
+        intervals = compute_cumulative_deltas(
+            snapshots,
+            ["views", "likes"],
+            group_keys=("source",),
+        )
+        self.assertEqual(len(intervals), 2)
+        api_row, csv_row = intervals
+        self.assertEqual(api_row["group"], {"source": "api"})
+        self.assertEqual((api_row["from_id"], api_row["to_id"]), ("s1", "s2"))
+        self.assertEqual(api_row["deltas"], {"views": 50, "likes": None})
+        self.assertTrue(api_row["rollback_detected"])
+        self.assertEqual(api_row["rollback_keys"], ["likes"])
+
+        self.assertEqual(csv_row["group"], {"source": "csv"})
+        self.assertEqual(csv_row["deltas"], {"views": 40, "likes": None})
+        self.assertFalse(csv_row["rollback_detected"])
+
+        # Flat snapshots (metrics_key=None) and invalid empty metric_keys
+        flat = [
+            {"snapshot_id": "a", "observed_at": "2026-12-01T00:00:00Z", "views": 10},
+            {"snapshot_id": "b", "observed_at": "2026-12-01T06:00:00Z", "views": 25},
+        ]
+        self.assertEqual(
+            compute_cumulative_deltas(flat, ["views"], metrics_key=None)[0]["deltas"],
+            {"views": 15},
+        )
+        with self.assertRaises(InputInvalidError):
+            compute_cumulative_deltas(flat, [])
+
+    def test_select_cohort_snapshot_rejects_early_and_respects_priority(self):
+        published_at = "2026-12-01T00:00:00Z"
+        snapshots = [
+            {"snapshot_id": "early", "source": "api", "observed_at": "2026-12-01T23:59:00Z", "metrics": {"views": 50}},
+            {"snapshot_id": "d1_csv", "source": "csv", "observed_at": "2026-12-02T00:10:00Z", "metrics": {"views": 100}},
+            {"snapshot_id": "d1_api_incomplete", "source": "api", "observed_at": "2026-12-02T00:30:00Z", "metrics": {}},
+            {"snapshot_id": "d1_api_ok", "source": "api", "observed_at": "2026-12-02T01:00:00Z", "metrics": {"views": 120}},
+            {"snapshot_id": "late", "source": "api", "observed_at": "2026-12-02T10:00:00Z", "metrics": {"views": 200}},
+        ]
+        # Respects source_priority ("api" > "csv") and predicate (views present)
+        chosen = select_cohort_snapshot(
+            published_at,
+            snapshots,
+            target_hours=24,
+            tolerance_hours=6,
+            source_priority=["api", "csv"],
+            predicate=lambda s: s["metrics"].get("views") is not None,
+        )
+        self.assertIsNotNone(chosen)
+        assert chosen is not None
+        self.assertEqual(chosen["snapshot_id"], "d1_api_ok")
+
+        # Without source_priority, picks earliest qualifying snapshot at/after 24h
+        earliest = select_cohort_snapshot(
+            published_at,
+            snapshots,
+            target_hours=24,
+            tolerance_hours=6,
+            predicate=lambda s: s["metrics"].get("views") is not None,
+        )
+        assert earliest is not None
+        self.assertEqual(earliest["snapshot_id"], "d1_csv")
+
+        # Only early snapshot available -> must return None
+        self.assertIsNone(
+            select_cohort_snapshot(published_at, [snapshots[0]], target_hours=24, tolerance_hours=6)
+        )
+        with self.assertRaises(InputInvalidError):
+            select_cohort_snapshot(published_at, snapshots, target_hours=-1, tolerance_hours=6)

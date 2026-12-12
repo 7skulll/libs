@@ -16,9 +16,9 @@ JSON 适合整份数据的读取或原子替换，JSONL 适合逐条追加事件
 
 ## 文本时间与链接
 
-`parse_as_of()` 可接收固定时间锚点以便回放，省略参数值时读取当前 UTC 时间。`normalize_url()` 用于常规 URL 清洗，`canonical_link_key()` 还会合并等价的原稿链接形式。`host_identity()` 用于提取发布机构或平台标识。
+`parse_as_of()` 可接收固定时间锚点以便回放，省略参数值时读取当前 UTC 时间。多时区业务使用 `parse_datetime_to_utc()` 将本地时间按显式 IANA 时区转为 UTC（拒绝无时区时间静默按 UTC 解释），并用 `resolve_time_window()` / `in_time_window()` 计算或判断 `[start, end)` 半开周期窗口。`normalize_url()` 用于常规 URL 清洗，`canonical_link_key()` 还会合并等价的原稿链接形式。`host_identity()` 用于提取发布机构或平台标识。
 
-相关入口为 `clean_text`、`parse_as_of`、`normalize_url`、`canonical_link_key`、`fingerprint`。
+相关入口为 `clean_text`、`parse_as_of`、`parse_datetime_to_utc`、`resolve_time_window`、`in_time_window`、`normalize_url`、`canonical_link_key`、`fingerprint`。
 
 ## 内容缓存
 
@@ -77,6 +77,8 @@ assert summary["remaining_usd"] == 4.25
 - `BudgetLedger(*, limit_usd=None, approval_threshold_usd=None, log_path=None)` / `BudgetReservation` / `BudgetSummary` — 外部调用预算账本及[返回类型](#预算账本)
 - `text.clean_text(raw, max_len=None) -> str` — 剥离 CDATA/HTML/占位符/模板废话
 - `text.parse_as_of(as_of) -> datetime` / `text.format_utc(dt) -> str` — UTC 锚点时钟
+- `text.parse_datetime_to_utc(raw, *, default_tz=None) -> datetime` — 解析带时区或本地时间为 UTC；无时区输入必须提供 `default_tz`（IANA 时区），否则抛 `InputInvalidError`
+- `text.resolve_time_window(start, end, *, tz="UTC") -> tuple[datetime, datetime]` / `text.in_time_window(ts, start, end, *, tz="UTC") -> bool` — 业务时区下的 `[start, end)` 半开周期窗口换算与归属判断
 - `text.normalize_url(url) -> str` / `text.canonical_link_key(url) -> str` / `text.host_identity(url) -> str` — URL 规范化、原稿级出处键（合并 www/m/amp 与 http/https）及发布机构/平台标识推导
 - `text.fingerprint(title, url="", prefix="lead") -> str` — 基于规范化 URL（优先）或标题的确定性 12 位指纹 ID
 - `LibraryError` — 公共异常的基类，提供机器可读的错误码与诊断信息。

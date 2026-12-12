@@ -4,6 +4,7 @@ from __future__ import annotations
 import pathlib
 import tempfile
 import unittest
+from datetime import datetime, timezone
 
 from libs.core import (
     BudgetExceededError,
@@ -12,7 +13,11 @@ from libs.core import (
     InputInvalidError,
     append_jsonl,
     cache_key,
+    format_utc,
+    in_time_window,
+    parse_datetime_to_utc,
     read_jsonl,
+    resolve_time_window,
 )
 
 
@@ -92,6 +97,59 @@ class CoreExtrasTests(unittest.TestCase):
             reloaded = BudgetLedger(limit_usd=10.0, approval_threshold_usd=5.0, log_path=log_path)
             self.assertEqual(reloaded.summary()["settled_usd"], 3.5)
             self.assertEqual(reloaded.summary()["entry_count"], 2)
+
+    def test_parse_datetime_to_utc_and_half_open_time_window(self) -> None:
+        # Aware timestamps convert directly without needing default_tz
+        self.assertEqual(
+            format_utc(parse_datetime_to_utc("2026-12-01T08:00:00+08:00")),
+            "2026-12-01T00:00:00Z",
+        )
+        self.assertEqual(
+            format_utc(parse_datetime_to_utc("2026-12-01T00:00:00Z")),
+            "2026-12-01T00:00:00Z",
+        )
+        # Common local formats with explicit default_tz
+        self.assertEqual(
+            format_utc(parse_datetime_to_utc("2026/12/01 08:30", default_tz="Asia/Shanghai")),
+            "2026-12-01T00:30:00Z",
+        )
+        # Naive datetime without default_tz must fail explicitly
+        with self.assertRaises(InputInvalidError):
+            parse_datetime_to_utc("2026-12-01 08:30:00")
+        with self.assertRaises(InputInvalidError):
+            parse_datetime_to_utc(datetime(2026, 12, 1, 8, 30))
+        with self.assertRaises(InputInvalidError):
+            parse_datetime_to_utc("2026-12-01 08:30:00", default_tz="Mars/Olympus")
+        with self.assertRaises(InputInvalidError):
+            parse_datetime_to_utc("")
+
+        # Half-open [start, end) window in Asia/Shanghai
+        start_utc, end_utc = resolve_time_window("2026-12-01", "2026-12-08", tz="Asia/Shanghai")
+        self.assertEqual(format_utc(start_utc), "2026-11-30T16:00:00Z")
+        self.assertEqual(format_utc(end_utc), "2026-12-07T16:00:00Z")
+
+        # Start boundary included, end boundary excluded
+        self.assertTrue(
+            in_time_window("2026-11-30T16:00:00Z", "2026-12-01", "2026-12-08", tz="Asia/Shanghai")
+        )
+        self.assertFalse(
+            in_time_window("2026-11-30T15:59:59Z", "2026-12-01", "2026-12-08", tz="Asia/Shanghai")
+        )
+        self.assertFalse(
+            in_time_window("2026-12-07T16:00:00Z", "2026-12-01", "2026-12-08", tz="Asia/Shanghai")
+        )
+        self.assertTrue(
+            in_time_window(
+                datetime(2026, 12, 7, 15, 59, 59, tzinfo=timezone.utc),
+                "2026-12-01",
+                "2026-12-08",
+                tz="Asia/Shanghai",
+            )
+        )
+        # Empty window [t, t) is valid and always False; inverted window raises
+        self.assertFalse(in_time_window("2026-12-01", "2026-12-01", "2026-12-01", tz="UTC"))
+        with self.assertRaises(InputInvalidError):
+            resolve_time_window("2026-12-08", "2026-12-01", tz="Asia/Shanghai")
 
 
 if __name__ == "__main__":

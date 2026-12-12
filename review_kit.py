@@ -1,12 +1,17 @@
 """libs/review_kit.py — Reviewer（复盘 / review）领域标准能力库（仅依赖标准库/libs.core）。
 
 提供：安全统计原语（safe_div / mean / median / coverage / pct_change）、
-互动综合分、Top N% 爆款划分、多维 Lift 归因表与画像增量候选提取。
+互动综合分、Top N% 爆款划分、多维 Lift 归因表、画像增量候选提取、
+累计快照差分与回撤检测，以及观察窗口快照匹配。
 """
 from __future__ import annotations
 
 import math
-from typing import Any, Iterable, Literal, Sequence
+from datetime import datetime
+from typing import Any, Callable, Iterable, Literal, Sequence
+
+from libs.core.errors import InputInvalidError
+from libs.core.text import parse_datetime_to_utc
 
 DEFAULT_ENGAGEMENT_WEIGHTS: dict[str, float] = {
     "views": 0.01,
@@ -243,3 +248,151 @@ def extract_profile_deltas(
             }
         )
     return deltas
+
+
+def _finite_number(value: Any) -> int | float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value):
+        return None
+    return value
+
+
+def _extract_metrics(snapshot: dict[str, Any], metrics_key: str | None) -> dict[str, Any]:
+    if metrics_key is None:
+        return snapshot
+    nested = snapshot.get(metrics_key)
+    if isinstance(nested, dict):
+        return nested
+    return {}
+
+
+def compute_cumulative_deltas(
+    snapshots: Sequence[dict[str, Any]],
+    metric_keys: Sequence[str],
+    *,
+    observed_at_key: str = "observed_at",
+    id_key: str = "snapshot_id",
+    metrics_key: str | None = "metrics",
+    group_keys: Sequence[str] = (),
+    default_tz: str | None = None,
+) -> list[dict[str, Any]]:
+    """计算累计型指标快照的相邻区间增量，并检测单调回撤。
+
+    参考 Prometheus counter 重置检测思路：按 ``group_keys`` 分组（默认不分组）、
+    按观测时间升序排列后逐对做差。当任一指标出现 ``curr < prev``（平台去重、修正或重置）
+    时，将该指标记入 ``rollback_keys`` 且区间增量置为 ``None``，避免污染正常增长统计。
+
+    输入：快照记录序列与待比较的 ``metric_keys``（不能为空）；``metrics_key`` 为 ``None`` 时
+    直接从快照顶层读取指标。时间字段无法解析或缺少时区（且未给 ``default_tz``）时抛出
+    ``InputInvalidError``。
+    输出：区间增量字典列表，含 ``group``、``from_id``、``to_id``、``from_observed_at``、
+    ``to_observed_at``、``deltas``、``rollback_detected`` 与 ``rollback_keys``。
+    副作用：无（纯计算，不修改输入）。
+    """
+    keys = [str(k) for k in metric_keys if str(k)]
+    if not keys:
+        raise InputInvalidError("metric_keys must not be empty")
+
+    grouped: dict[tuple[Any, ...], list[tuple[datetime, str, dict[str, Any]]]] = {}
+    for snap in snapshots:
+        if observed_at_key not in snap:
+            raise InputInvalidError(f"Snapshot missing observed_at field: {observed_at_key!r}")
+        obs_dt = parse_datetime_to_utc(snap[observed_at_key], default_tz=default_tz)
+        grp_key = tuple(snap.get(gk) for gk in group_keys)
+        grouped.setdefault(grp_key, []).append((obs_dt, str(snap.get(id_key, "")), snap))
+
+    intervals: list[dict[str, Any]] = []
+    for grp_key in sorted(grouped, key=lambda item: tuple("" if v is None else str(v) for v in item)):
+        ordered = sorted(grouped[grp_key], key=lambda item: (item[0], item[1]))
+        group_dict = {gk: gv for gk, gv in zip(group_keys, grp_key)}
+        for (_, _, prev), (_, _, curr) in zip(ordered, ordered[1:]):
+            prev_metrics = _extract_metrics(prev, metrics_key)
+            curr_metrics = _extract_metrics(curr, metrics_key)
+            deltas: dict[str, int | float | None] = {}
+            rollback_keys: list[str] = []
+            for k in keys:
+                p_val = _finite_number(prev_metrics.get(k))
+                c_val = _finite_number(curr_metrics.get(k))
+                if p_val is None or c_val is None:
+                    deltas[k] = None
+                    continue
+                diff = c_val - p_val
+                if diff < 0:
+                    rollback_keys.append(k)
+                    deltas[k] = None
+                elif isinstance(diff, float) and diff.is_integer():
+                    deltas[k] = int(diff)
+                else:
+                    deltas[k] = diff
+            intervals.append(
+                {
+                    "group": group_dict,
+                    "from_id": prev.get(id_key),
+                    "to_id": curr.get(id_key),
+                    "from_observed_at": prev[observed_at_key],
+                    "to_observed_at": curr[observed_at_key],
+                    "deltas": deltas,
+                    "rollback_detected": bool(rollback_keys),
+                    "rollback_keys": rollback_keys,
+                }
+            )
+    return intervals
+
+
+def select_cohort_snapshot(
+    published_at: str | datetime,
+    snapshots: Sequence[dict[str, Any]],
+    *,
+    target_hours: float,
+    tolerance_hours: float,
+    observed_at_key: str = "observed_at",
+    id_key: str = "snapshot_id",
+    source_key: str = "source",
+    source_priority: Sequence[str] | None = None,
+    predicate: Callable[[dict[str, Any]], bool] | None = None,
+    default_tz: str | None = None,
+) -> dict[str, Any] | None:
+    """在观察窗口 ``[target_hours, target_hours + tolerance_hours]`` 内选择最早达标的快照。
+
+    用于 D1/D7 等成熟度对齐分析：严格拒绝早于 ``target_hours`` 的过早样本；
+    在满足窗口且通过可选 ``predicate`` 的候选中，优先按 ``source_priority`` 排序，
+    同源优先级内取最早达到目标时点的快照（同分按 ``id_key`` 稳定打破平局）。
+
+    输入：发布时间 ``published_at``、快照序列、非负 ``target_hours`` 与 ``tolerance_hours``。
+    参数非法或时间无法解析时抛出 ``InputInvalidError``。
+    输出：命中的快照字典（原样返回，不修改输入）；无符合条件的快照时返回 ``None``。
+    副作用：无（纯计算）。
+    """
+    th = _finite_number(target_hours)
+    tol = _finite_number(tolerance_hours)
+    if th is None or th < 0:
+        raise InputInvalidError(f"target_hours must be a finite number >= 0, got: {target_hours!r}")
+    if tol is None or tol < 0:
+        raise InputInvalidError(f"tolerance_hours must be a finite number >= 0, got: {tolerance_hours!r}")
+
+    pub_dt = parse_datetime_to_utc(published_at, default_tz=default_tz)
+    priority_list = list(source_priority) if source_priority is not None else None
+    max_hours = float(th) + float(tol)
+
+    qualified: list[tuple[int, float, str, dict[str, Any]]] = []
+    for snap in snapshots:
+        if observed_at_key not in snap:
+            raise InputInvalidError(f"Snapshot missing observed_at field: {observed_at_key!r}")
+        obs_dt = parse_datetime_to_utc(snap[observed_at_key], default_tz=default_tz)
+        elapsed_hours = (obs_dt - pub_dt).total_seconds() / 3600.0
+        if elapsed_hours < float(th) or elapsed_hours > max_hours:
+            continue
+        if predicate is not None and not predicate(snap):
+            continue
+        if priority_list is None:
+            rank = 0
+        else:
+            src = snap.get(source_key)
+            rank = priority_list.index(src) if src in priority_list else len(priority_list)
+        qualified.append((rank, elapsed_hours, str(snap.get(id_key, "")), snap))
+
+    if not qualified:
+        return None
+    qualified.sort(key=lambda item: (item[0], item[1], item[2]))
+    return qualified[0][3]
