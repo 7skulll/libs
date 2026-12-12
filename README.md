@@ -70,6 +70,15 @@
 | 工具调用门禁、凭证授权 | `libs.guard_kit.evaluate_tool_call`、`libs.guard_kit.authorize_credential_use` | 检查工具或凭证调用是否符合项目策略 | [工具与凭证决策](docs/guard.md#工具与凭证决策) |
 | 检测密钥、敏感数据脱敏、审计日志 | `libs.guard_kit.scan_secrets`、`libs.guard_kit.redact_secrets` | 脱敏敏感内容并生成审计事件 | [脱敏与审计](docs/guard.md#脱敏与审计) |
 
+### 多 Agent 与长程编排
+
+| 任务词 | 公开入口 | 适用场景 | 领域说明 |
+|---|---|---|---|
+| 任务 DAG、拓扑调度、跨 Session 账本、租约认领、重试熔断 | `libs.orchestration_kit.validate_task_dag`、`libs.orchestration_kit.TaskLedger` | 编排多 Agent 依赖任务，管理认领租约、超时回收与失败熔断 | [任务 DAG 与租约账本](docs/orchestration.md#任务-dag-与租约账本) |
+| 幂等事件日志、状态推导、步级缓存、崩溃续跑 | `libs.orchestration_kit.EventLog`、`libs.orchestration_kit.StepMemo` | 按 `request_id` 幂等记录事实事件，缓存昂贵步骤结果防重复计费 | [事件日志与步级幂等](docs/orchestration.md#事件日志与步级幂等) |
+| 多 Agent 派单信封、结构化回执、决策门禁 | `libs.orchestration_kit.build_dispatch_envelope`、`libs.orchestration_kit.DecisionStore` | 隔离传递任务目标与客观回执，挂起并裁决人工/协调者决策门禁 | [交接信封与决策门禁](docs/orchestration.md#交接信封与决策门禁) |
+| Git Worktree 隔离、并行分支、工作区洁净检查 | `libs.orchestration_kit.create_task_worktree`、`libs.orchestration_kit.inspect_worktree_state` | 为并行编码 Agent 分配独立 worktree，校验洁净度与相对基线改动 | [Git Worktree 隔离](docs/orchestration.md#git-worktree-隔离) |
+
 ### 音视频制作
 
 | 任务词 | 公开入口 | 适用场景 | 领域说明 |
@@ -138,6 +147,7 @@ git -C libs checkout --detach '<commit-sha>'
 - `libs.review_kit` [内容复盘领域说明](docs/review.md)
 - `libs.audit_kit` [代码审计领域说明](docs/audit.md)
 - `libs.guard_kit` [Agent 运行安全领域说明](docs/guard.md)
+- `libs.orchestration_kit` [多 Agent 与长程编排领域说明](docs/orchestration.md)
 - `libs.media_kit` [音视频制作领域说明](docs/media.md)
 - `libs.image_kit` [图像制作领域说明](docs/image.md)
 - `libs.document_kit` [文档制作领域说明](docs/document.md)
