@@ -1,6 +1,6 @@
 """公共错误、读写、缓存、预算及文本与时间工具。"""
 
-from libs.core.budget import BudgetLedger
+from libs.core.budget import BudgetLedger, BudgetReservation, BudgetSummary
 from libs.core.cache import ContentCache, cache_key
 from libs.core.errors import (
     BudgetExceededError,
@@ -45,6 +45,8 @@ __all__ = [
     "cache_key",
     "ContentCache",
     "BudgetLedger",
+    "BudgetReservation",
+    "BudgetSummary",
     "PLACEHOLDERS",
     "BOILERPLATE_TEXTS",
     "is_placeholder",

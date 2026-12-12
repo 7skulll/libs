@@ -7,11 +7,35 @@ from __future__ import annotations
 
 import pathlib
 import uuid
-from typing import Any
+from typing import Any, Literal, TypedDict
 
 from libs.core.errors import BudgetExceededError, InputInvalidError
 from libs.core.io import read_json, write_json
 from libs.core.text import format_utc, parse_as_of
+
+
+class BudgetReservation(TypedDict):
+    """`reserve()` 返回的在途预留快照。"""
+
+    reservation_id: str
+    tool_name: str
+    status: Literal["reserved"]
+    estimated_usd: float
+    actual_usd: None
+    created_at: str
+    updated_at: str
+    metadata: dict[str, Any]
+
+
+class BudgetSummary(TypedDict):
+    """账本快照，金额以美元计。"""
+
+    limit_usd: float | None
+    settled_usd: float
+    reserved_usd: float
+    committed_usd: float
+    remaining_usd: float | None
+    entry_count: int
 
 
 class BudgetLedger:
@@ -60,7 +84,7 @@ class BudgetLedger:
             },
         )
 
-    def summary(self) -> dict[str, float | int | None]:
+    def summary(self) -> BudgetSummary:
         """返回当前已结算金额、在途预留金额、总占用与剩余预算。"""
         settled = 0.0
         reserved = 0.0
@@ -89,11 +113,12 @@ class BudgetLedger:
         approved: bool = False,
         metadata: dict[str, Any] | None = None,
         timestamp: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> BudgetReservation:
         """为一次外部调用预留预算。
 
         输入：``tool_name`` 非空；``estimated_usd >= 0``；``approved`` 表示高额调用是否已获审批。
-        输出：包含 ``reservation_id`` 与状态的预留记录字典。
+        输出：``BudgetReservation`` 字典。用 ``reservation_id`` 结算或释放；
+        ``status`` 为 ``"reserved"``，``actual_usd`` 为 ``None``。
         失败：超总预算或超审批阈值且未审批时抛出 ``BudgetExceededError``。
         """
         name = str(tool_name or "").strip()
@@ -122,7 +147,7 @@ class BudgetLedger:
 
         res_id = f"res_{uuid.uuid4().hex[:12]}"
         ts = format_utc(parse_as_of(timestamp)) if timestamp else format_utc(parse_as_of(None))
-        entry = {
+        entry: BudgetReservation = {
             "reservation_id": res_id,
             "tool_name": name,
             "status": "reserved",
@@ -132,9 +157,9 @@ class BudgetLedger:
             "updated_at": ts,
             "metadata": dict(metadata or {}),
         }
-        self._entries[res_id] = entry
+        self._entries[res_id] = dict(entry)
         self._persist()
-        return dict(entry)
+        return entry
 
     def reconcile(
         self,

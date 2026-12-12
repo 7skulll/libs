@@ -30,7 +30,27 @@
 
 响度测量读取实际音轨并返回 LUFS 等数据，使用系统 `ffmpeg`。成片回读用系统 `ffprobe` 核对分辨率、像素格式和其他请求属性。
 
-相关入口为 `measure_loudness`、`verify_video_output`。
+`verify_video_output()` 返回 `VideoOutputVerification` 字典，始终包含三个字段。
+
+| 字段 | 含义 |
+|---|---|
+| `ok` | 所有启用的规格检查通过时为 `True` |
+| `issues` | 不符项的说明列表，通过时为空列表 |
+| `probe` | `probe_media()` 返回的 `MediaProbe` 字典，包含宽高（像素）、`duration_sec`（秒）等。帧数不可得时 `actual_frames` 为 `None`，没有音轨时 `audio` 为 `None` |
+
+即使规格不符，只要成功探测文件，仍可从 `probe` 读取实测数据。文件缺失、为空或无法识别视频流等探测错误抛出 `InputInvalidError`。找不到 `ffprobe` 时抛出 `SourceUnavailableError`，探测超时抛出 `BudgetExceededError`。
+
+将 `finished.mp4` 换成你的成片路径。
+
+```python
+from libs.media_kit import verify_video_output
+
+result = verify_video_output("finished.mp4", expected_width=1080, expected_height=1920)
+if result["ok"]:
+    print(f"成片时长 {result['probe']['duration_sec']:.2f} 秒")
+else:
+    print("\n".join(result["issues"]))
+```
 
 ## 卡点与起播
 
@@ -89,6 +109,42 @@ with TemporaryDirectory() as temp:
 - `composite_chroma_key(foreground_path, background_path, output_path, *, width, height, background_is_still=False, color="00ff00", similarity=0.15, blend=0.05, timeout_seconds=120.0, ffmpeg_bin="ffmpeg") -> Path` 接受本地前景视频、背景图像或视频以及显式目标画幅。静止图片请指定 `background_is_still=True`。目标宽高是正偶数像素，色键颜色是六位 RGB 十六进制，容差范围为 0.01 至 1，边缘混合范围为 0 至 1。
 - 背景等比放大后从中心裁切并循环，前景在画幅内等比居中。输出以背景帧率为准，结束时间由前景视频流决定，保留前景第一条音轨并按视频时长补齐或截断。保存为 H.264/AAC MP4，依赖具备相应编码器及滤镜的 FFmpeg。资源与原子替换规则同[声音处理](#声音处理)。
 
+## 视频装配
+
+- `concatenate_videos(inputs, output_path, *, width, height, fps=30, fit_mode="cover", audio_mode="drop", sample_rate=48000, channels=2, crf=20, preset="medium", timeout_seconds=300.0, ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe") -> Path` 按输入顺序将多段视频统一画幅（`cover` 居中裁切或 `contain` 黑边居中）、帧率与 `yuv420p` 像素格式后拼接为 H.264 MP4（含 `+faststart`）。目标宽高须为正偶数像素，输出路径须以 `.mp4` 结尾。
+  - **源音轨保留规则**：`audio_mode="drop"`（默认）丢弃全部源音轨、仅输出视频流，适合后续由调用方配合 `mix_audio_tracks` 与 `mux_video_audio` 统一配音封装；`audio_mode="keep"` 保留每段第一条音轨并统一采样率与声道后同步拼接为 AAC，若其中部分片段不含音轨（例如与静图视频混拼），自动按该片段视频时长补齐静音以避免音画错位。
+- `render_image_clip(image_path, output_path, *, duration_sec, width, height, fps=30, fit_mode="cover", crf=20, preset="medium", timeout_seconds=120.0, ffmpeg_bin="ffmpeg") -> Path` 将单张本地静图渲染为指定时长（秒）、画幅与帧率的无声 H.264（`yuv420p`）MP4 片段，可直接传入 `concatenate_videos` 或 `mux_video_audio`。
+- `mux_video_audio(video_path, audio_path, output_path, *, mismatch_policy="pad_audio", duration_tolerance_sec=0.25, audio_bitrate="192k", sample_rate=48000, channels=2, timeout_seconds=180.0, ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe") -> Path` 将 `video_path` 的第一条视频流无损直通（`-c:v copy`）并与独立音轨封装为 H.264/AAC MP4（含 `+faststart`）。
+  - **源音轨规则**：始终丢弃 `video_path` 原有音轨，以 `audio_path` 替换；当 `audio_path=None` 时，自动生成与视频等长的静音 AAC 音轨。
+  - **音画时长不一致处理（`mismatch_policy`）**：
+    - `pad_audio`（默认，以视频时长为准）：音频短于视频时尾部补静音至视频结束，音频长于视频时按视频时长截断。
+    - `shortest`：以视频和音频中较短一方结束，不补静音。
+    - `error`：封装前用 `ffprobe` 核对音画时长差，超过 `duration_tolerance_sec` 时抛 `InputInvalidError`，拒绝静默截断或补齐。
+- 资源与原子替换规则同[声音处理](#声音处理)。
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from libs.media_kit import (
+    concatenate_videos,
+    mux_video_audio,
+    probe_media,
+    render_image_clip,
+    synthesize_pulse_wav,
+)
+
+with TemporaryDirectory() as temp:
+    root = Path(temp)
+    clip_a = render_image_clip("slide_a.png", root / "a.mp4", duration_sec=2.0, width=720, height=1280, fps=30)
+    clip_b = render_image_clip("slide_b.png", root / "b.mp4", duration_sec=2.0, width=720, height=1280, fps=30)
+    joined = concatenate_videos([clip_a, clip_b], root / "video_only.mp4", width=720, height=1280, fps=30)
+    voice = root / "voice.wav"
+    synthesize_pulse_wav(voice, duration_sec=4.0)
+    final = mux_video_audio(joined, voice, root / "final.mp4", mismatch_policy="pad_audio")
+    assert probe_media(final)["has_audio"] is True
+```
+
 ## 时间线预检
 
 渲染前检查输入片段的区间、素材字段、镜头重复和静态画面风险。评分适合为项目提供诊断和后续人工检查的线索。
@@ -99,16 +155,17 @@ with TemporaryDirectory() as temp:
 
 - `parse_fraction / timebase_to_fraction / seconds_to_ts / ts_to_seconds / frames_to_ts / ts_to_frames / duration_frames_from_ts / frames_to_tc / parse_time_to_seconds / parse_time_range` — 分数精度时间基与时间码换算（无外部依赖）
 - `MEDIA_PROFILES` / `get_media_profile(name) -> dict` / `build_export_ffmpeg_args(profile, *, fps=None, target_lufs=None, ...) -> list[str]` — 平台交付画幅与兼容编码预设（统一 `yuv420p`、偶数宽高、可选 `loudnorm`）
-- `file_fingerprint(file_path) -> str` / `probe_media(file_path, *, count_frames=False, timeout_seconds=30.0) -> dict` / `probe_audio(file_path, *, timeout_seconds=30.0) -> dict` — 内容指纹、`ffprobe` 媒体探测与缺失/空文件诊断（依赖系统 `ffprobe`）
+- `file_fingerprint(file_path) -> str` / `probe_media(file_path, *, count_frames=False, timeout_seconds=30.0) -> MediaProbe` / `probe_audio(file_path, *, timeout_seconds=30.0) -> dict` — 内容指纹、`ffprobe` 媒体探测与缺失/空文件诊断（依赖系统 `ffprobe`）
 - `plan_sample_timestamps(duration_sec, *, scenes=None, step_sec=2.0, max_frames=24) -> list[float]` / `extract_frame(file_path, sec, output_path, *, width=360, accurate=False) -> Path` — 确定性抽帧规划与原子单帧抽取（依赖系统 `ffmpeg`）
 - `detect_scenes(file_path, *, threshold=0.30, min_scene_sec=0.4) -> list[dict]` / `detect_silences(file_path, *, noise_db=-50.0, min_duration_sec=1.5) -> dict` / `detect_black_frames(file_path, *, min_duration_sec=1.5) -> list[dict]` — 镜头切点、静音/音量与黑场检测（依赖系统 `ffmpeg`）
-- `measure_loudness(file_path) -> dict` / `verify_video_output(file_path, *, expected_width=None, expected_height=None, expected_pix_fmt="yuv420p", ...) -> dict` — EBU R128 响度（LUFS / LRA / dBTP）测量与成片规格回读（依赖系统 `ffmpeg` / `ffprobe`）
+- `measure_loudness(file_path) -> dict` / `verify_video_output(file_path, *, expected_width=None, expected_height=None, expected_pix_fmt="yuv420p", ...) -> VideoOutputVerification` — EBU R128 响度（LUFS / LRA / dBTP）测量与[成片规格回读](#成片测量)（依赖系统 `ffmpeg` / `ffprobe`）
 - `trim_media(input_path, output_path, *, start_sec, end_sec, reencode=True, profile=None, target_lufs=None) -> Path` / `normalize_audio_loudness(input_path, output_path, *, target_lufs=-14.0) -> Path` — 无状态精确裁剪与响度归一化导出（原子落盘，依赖系统 `ffmpeg`）
 - `synthesize_pulse_wav(output_path, *, bpm=120.0, duration_sec=6.0) -> dict` / `detect_beats(file_path) -> dict` / `find_high_energy_offset(file_path, window_sec) -> dict` / `compute_beat_alignment(beat_time_sec, target_cut_frames, *, fps=24) -> dict` — 离线脉冲音轨生成、拍点检测、高能起播偏移与帧级卡点对齐
 - `format_srt_timestamp / parse_srt_timestamp / merge_subtitle_cues / generate_srt / write_srt` — 字幕时间轴防重叠归整与 SRT 原子读写
 - `SubtitleCue / parse_subtitles / read_subtitles / combine_bilingual_cues / schedule_subtitle_cues / generate_webvtt / write_webvtt` — [字幕文件与配音时间线](#字幕文件与配音时间线)
 - `AudioTrack / AudioDucking / mix_audio_tracks / concatenate_audio / change_audio_tempo` — [声音处理](#声音处理)
 - `composite_chroma_key` — [色键合成](#色键合成)
+- `concatenate_videos / render_image_clip / mux_video_audio` — [视频装配](#视频装配)
 - `validate_timeline_cuts / score_slideshow_risk / check_shot_variation` — 渲染前静态规则校验（区间合法性、幻灯片风险评分、连续镜头单调性检查）
 
 ## 组合示例

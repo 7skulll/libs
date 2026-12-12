@@ -22,10 +22,13 @@ from libs.media_kit import (
     combine_bilingual_cues,
     composite_chroma_key,
     concatenate_audio,
+    concatenate_videos,
     mix_audio_tracks,
+    mux_video_audio,
     parse_subtitles,
     probe_media,
     read_subtitles,
+    render_image_clip,
     schedule_subtitle_cues,
     write_webvtt,
 )
@@ -199,3 +202,89 @@ class AudioVideoProductionTests(unittest.TestCase):
                 ["ffmpeg", "-v", "error", "-i", str(out), "-vf", "scale=1:1", "-frames:v", "1",
                  "-pix_fmt", "rgb24", "-f", "rawvideo", "-"], timeout=15)
             self.assertGreater(pixel[2], 200)
+
+    def test_render_image_clip_and_concatenate_videos_audio_modes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            img = folder / "still.png"
+            still_clip = folder / "still.mp4"
+            av_clip = folder / "av.mp4"
+            joined_drop = folder / "joined_drop.mp4"
+            joined_keep = folder / "joined_keep.mp4"
+
+            self.generate(img, "-f", "lavfi", "-i", "color=red:s=160x90:d=1", "-frames:v", "1")
+            render_image_clip(img, still_clip, duration_sec=0.8, width=128, height=192, fps=24, fit_mode="cover")
+            still_info = probe_media(still_clip)
+            self.assertEqual((still_info["width"], still_info["height"]), (128, 192))
+            self.assertEqual(still_info["pix_fmt"], "yuv420p")
+            self.assertFalse(still_info["has_audio"])
+            self.assertAlmostEqual(still_info["duration_sec"], 0.8, delta=0.15)
+
+            self.generate(
+                av_clip,
+                "-f", "lavfi", "-i", "color=blue:s=240x180:r=30:d=0.8",
+                "-f", "lavfi", "-i", "sine=f=440:d=0.8:r=44100",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
+            )
+
+            # audio_mode='drop': normalizes mixed sizes/fps and strips audio
+            concatenate_videos(
+                [still_clip, av_clip], joined_drop, width=128, height=192, fps=24, fit_mode="contain", audio_mode="drop"
+            )
+            drop_info = probe_media(joined_drop)
+            self.assertEqual((drop_info["width"], drop_info["height"]), (128, 192))
+            self.assertFalse(drop_info["has_audio"])
+            self.assertAlmostEqual(drop_info["duration_sec"], 1.6, delta=0.25)
+
+            # audio_mode='keep': preserves audio on av_clip and pads matching silence for audio-less still_clip
+            concatenate_videos(
+                [still_clip, av_clip], joined_keep, width=128, height=192, fps=24, audio_mode="keep"
+            )
+            keep_info = probe_media(joined_keep)
+            self.assertTrue(keep_info["has_audio"])
+            self.assertAlmostEqual(keep_info["duration_sec"], 1.6, delta=0.25)
+
+            with self.assertRaises(InputInvalidError):
+                concatenate_videos([], joined_drop, width=128, height=192)
+            with self.assertRaises(InputInvalidError):
+                render_image_clip(img, still_clip, duration_sec=0.5, width=127, height=192)
+
+    def test_mux_video_audio_mismatch_policies_and_silent_track(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            vid = folder / "v.mp4"
+            short_aud = folder / "short.wav"
+            long_aud = folder / "long.wav"
+            out_pad = folder / "pad.mp4"
+            out_short = folder / "shortest.mp4"
+            out_silent = folder / "silent.mp4"
+
+            self.generate(
+                vid,
+                "-f", "lavfi", "-i", "color=green:s=128x128:r=24:d=1.2",
+                "-f", "lavfi", "-i", "sine=f=220:d=1.2:r=48000",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
+            )
+            self.generate(short_aud, "-f", "lavfi", "-i", "sine=f=440:d=0.4:r=48000")
+            self.generate(long_aud, "-f", "lavfi", "-i", "sine=f=440:d=2.0:r=48000")
+
+            # pad_audio: short audio padded to match 1.2s video
+            mux_video_audio(vid, short_aud, out_pad, mismatch_policy="pad_audio")
+            pad_info = probe_media(out_pad)
+            self.assertTrue(pad_info["has_audio"])
+            self.assertAlmostEqual(pad_info["duration_sec"], 1.2, delta=0.2)
+
+            # shortest: ends at 0.4s audio
+            mux_video_audio(vid, short_aud, out_short, mismatch_policy="shortest")
+            short_info = probe_media(out_short)
+            self.assertAlmostEqual(short_info["duration_sec"], 0.4, delta=0.2)
+
+            # error: rejects mismatch exceeding tolerance
+            with self.assertRaises(InputInvalidError):
+                mux_video_audio(vid, long_aud, folder / "err.mp4", mismatch_policy="error", duration_tolerance_sec=0.2)
+
+            # audio_path=None: synthesizes silent AAC track matching video duration
+            mux_video_audio(vid, None, out_silent)
+            silent_info = probe_media(out_silent)
+            self.assertTrue(silent_info["has_audio"])
+            self.assertAlmostEqual(silent_info["duration_sec"], 1.2, delta=0.2)

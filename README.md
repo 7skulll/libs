@@ -84,6 +84,7 @@
 | 完整字幕文件、WebVTT、ASS、双语字幕、按录音时长排字幕 | `libs.media_kit.parse_subtitles`、`libs.media_kit.combine_bilingual_cues`、`libs.media_kit.schedule_subtitle_cues` | 读取与转换字幕内容，并按素材时间组装字幕 | [字幕文件与配音时间线](docs/media.md#字幕文件与配音时间线) |
 | 多轨混音、BGM 闪避、音轨拼接、保音高变速 | `libs.media_kit.mix_audio_tracks`、`libs.media_kit.concatenate_audio`、`libs.media_kit.change_audio_tempo` | 按明确时间线处理本地音轨 | [声音处理](docs/media.md#声音处理) |
 | 色键、绿幕合成、背景替换 | `libs.media_kit.composite_chroma_key` | 将指定颜色变透明并合成到图像或视频背景 | [色键合成](docs/media.md#色键合成) |
+| 视频拼接、静图转视频、音视频封装 | `libs.media_kit.concatenate_videos`、`libs.media_kit.render_image_clip`、`libs.media_kit.mux_video_audio` | 统一规格后拼接多段视频、将静图转为视频片段、封装独立音轨 | [视频装配](docs/media.md#视频装配) |
 
 ### 图像、文档与文字制作
 

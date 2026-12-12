@@ -28,7 +28,7 @@ import struct
 import subprocess
 import tempfile
 import wave
-from typing import Any
+from typing import Any, TypedDict
 
 from libs._subtitles import (
     SubtitleCue as SubtitleCue,
@@ -477,13 +477,43 @@ def file_fingerprint(file_path: pathlib.Path | str, *, chunk_bytes: int = 1_048_
     return f"fp_{h.hexdigest()[:16]}"
 
 
+class MediaAudioStream(TypedDict):
+    """媒体探测结果里的第一条音轨。"""
+
+    codec: str
+    sample_rate: int
+    channels: int
+    channel_layout: str
+    duration_sec: float | None
+
+
+class MediaProbe(TypedDict):
+    """`probe_media()` 返回的视频与音轨信息。"""
+
+    path: str
+    filename: str
+    size_bytes: int
+    width: int
+    height: int
+    fps: float
+    r_frame_rate: str
+    video_codec: str
+    pix_fmt: str
+    time_base: str
+    duration_sec: float
+    duration_ts: int
+    actual_frames: int | None
+    has_audio: bool
+    audio: MediaAudioStream | None
+
+
 def probe_media(
     file_path: pathlib.Path | str,
     *,
     count_frames: bool = False,
     timeout_seconds: float = 30.0,
     ffprobe_bin: str = "ffprobe",
-) -> dict[str, Any]:
+) -> MediaProbe:
     """用 ``ffprobe`` 探测视频文件元数据，统一返回时间基、帧率、分辨率、像素格式与音轨信息。
 
     输入：``file_path`` 视频路径；``count_frames=True`` 时逐帧统计真实解码帧数 ``actual_frames``。
@@ -542,7 +572,7 @@ def probe_media(
     nb_read = v_stream.get("nb_read_frames") or v_stream.get("nb_frames")
     actual_frames = int(nb_read) if nb_read and str(nb_read).isdigit() else None
 
-    audio_info: dict[str, Any] | None = None
+    audio_info: MediaAudioStream | None = None
     if a_stream is not None:
         a_dur_raw = a_stream.get("duration") or fmt.get("duration")
         audio_info = {
@@ -1034,6 +1064,14 @@ def measure_loudness(
     }
 
 
+class VideoOutputVerification(TypedDict):
+    """成片规格核对结果，包含探测数据及所有不符项。"""
+
+    ok: bool
+    issues: list[str]
+    probe: MediaProbe
+
+
 def verify_video_output(
     file_path: pathlib.Path | str,
     *,
@@ -1045,10 +1083,11 @@ def verify_video_output(
     count_frames: bool = True,
     timeout_seconds: float = 60.0,
     ffprobe_bin: str = "ffprobe",
-) -> dict[str, Any]:
+) -> VideoOutputVerification:
     """回读实际成片文件并核对规格（分辨率、像素格式、时长、音轨、帧数）。
 
-    输出：``{"ok": bool, "issues": list[str], "probe": dict}``。
+    输出：``ok`` 在规格全部通过时为 ``True``，``issues`` 列出不符项，``probe`` 为探测结果。
+    失败：工具缺失、超时及无法探测的输入沿用 ``probe_media()`` 的异常。
     依赖：系统 ``ffprobe``。
     """
     info = probe_media(
@@ -1425,6 +1464,234 @@ def composite_chroma_key(
     args = ["-i", str(fg), *loop, "-i", str(bg), "-filter_complex", graph,
             "-map", "[video]", "-map", "0:a:0?", "-c:v", "libx264", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-af", "apad", "-shortest", "-map_metadata", "-1", "-f", "mp4"]
+    return _export_media(args, output_path, timeout_seconds=timeout_seconds, ffmpeg_bin=ffmpeg_bin)
+
+
+def _validate_video_canvas(width: int, height: int, fps: int, fit_mode: str, crf: int, preset: str) -> None:
+    if any(type(side) is not int or side < 2 or side % 2 for side in (width, height)):
+        raise InputInvalidError("width and height must be positive, even pixel counts")
+    if type(fps) is not int or not 1 <= fps <= 120:
+        raise InputInvalidError("fps must be an integer in [1, 120]")
+    if fit_mode not in ("cover", "contain"):
+        raise InputInvalidError("fit_mode must be 'cover' or 'contain'")
+    if type(crf) is not int or not 0 <= crf <= 51:
+        raise InputInvalidError("crf must be an integer in [0, 51]")
+    if not isinstance(preset, str) or not preset.strip():
+        raise InputInvalidError("preset must be a non-empty string")
+
+
+def _video_fit_filter(width: int, height: int, fps: int, fit_mode: str) -> str:
+    if fit_mode == "cover":
+        geom = f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}"
+    else:
+        geom = (
+            f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black"
+        )
+    return f"{geom},setsar=1,fps={fps},format=yuv420p"
+
+
+def concatenate_videos(
+    inputs: Sequence[pathlib.Path | str],
+    output_path: pathlib.Path | str,
+    *,
+    width: int,
+    height: int,
+    fps: int = 30,
+    fit_mode: str = "cover",
+    audio_mode: str = "drop",
+    sample_rate: int = 48_000,
+    channels: int = 2,
+    crf: int = 20,
+    preset: str = "medium",
+    timeout_seconds: float = 300.0,
+    ffmpeg_bin: str = "ffmpeg",
+    ffprobe_bin: str = "ffprobe",
+) -> pathlib.Path:
+    """按输入顺序将多段视频统一画幅、帧率与像素格式后拼接为 H.264 MP4 并原子落盘。
+
+    源音轨保留规则：
+    - ``audio_mode='drop'``（默认）：丢弃所有输入片段的源音轨，仅输出视频流，适合后续由
+      ``mix_audio_tracks`` 与 ``mux_video_audio`` 统一封装独立音轨。
+    - ``audio_mode='keep'``：保留每段输入的第一条音轨并统一采样率与声道后同步拼接为 AAC；
+      若部分片段不含音轨（如静图生成的无声片段），自动按该片段视频时长补齐静音以避免错位。
+    """
+    if not inputs or isinstance(inputs, (str, bytes)):
+        raise InputInvalidError("inputs must contain at least one video path")
+    _validate_video_canvas(width, height, fps, fit_mode, crf, preset)
+    if audio_mode not in ("drop", "keep"):
+        raise InputInvalidError("audio_mode must be 'drop' or 'keep'")
+    if pathlib.Path(output_path).suffix.lower() != ".mp4":
+        raise InputInvalidError("concatenate_videos output requires an .mp4 path")
+
+    vfilter = _video_fit_filter(width, height, fps, fit_mode)
+    args: list[str] = []
+    filters: list[str] = []
+    v_labels: list[str] = []
+    a_labels: list[str] = []
+
+    audio_fmt = _audio_format(sample_rate, channels) if audio_mode == "keep" else ""
+    layout = "mono" if channels == 1 else "stereo"
+
+    for index, path in enumerate(inputs):
+        src = _require_media_file(path)
+        args += ["-i", str(src)]
+        v_lbl = f"[v{index}]"
+        filters.append(f"[{index}:v:0]{vfilter},setpts=PTS-STARTPTS{v_lbl}")
+        v_labels.append(v_lbl)
+
+        if audio_mode == "keep":
+            probe = probe_media(src, timeout_seconds=min(30.0, timeout_seconds), ffprobe_bin=ffprobe_bin)
+            a_lbl = f"[a{index}]"
+            if probe.get("has_audio"):
+                filters.append(f"[{index}:a:0]{audio_fmt},asetpts=N/SR/TB{a_lbl}")
+            else:
+                dur = float(probe.get("duration_sec") or 0.0)
+                if dur <= 0.0:
+                    raise InputInvalidError(
+                        f"cannot synthesize matching silence for audio-less clip without duration: {src.name}"
+                    )
+                filters.append(
+                    f"anullsrc=r={sample_rate}:cl={layout},atrim=duration={dur:.6f},asetpts=N/SR/TB{a_lbl}"
+                )
+            a_labels.append(a_lbl)
+
+    if audio_mode == "keep":
+        interleaved = "".join(f"{v}{a}" for v, a in zip(v_labels, a_labels))
+        filters.append(f"{interleaved}concat=n={len(v_labels)}:v=1:a=1[video][audio]")
+        args += [
+            "-filter_complex", ";".join(filters),
+            "-map", "[video]", "-map", "[audio]",
+            "-c:v", "libx264", "-preset", preset.strip(), "-crf", str(crf), "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-ar", str(sample_rate), "-ac", str(channels),
+            "-movflags", "+faststart", "-map_metadata", "-1", "-f", "mp4",
+        ]
+    else:
+        filters.append(f"{''.join(v_labels)}concat=n={len(v_labels)}:v=1:a=0[video]")
+        args += [
+            "-filter_complex", ";".join(filters),
+            "-map", "[video]", "-an",
+            "-c:v", "libx264", "-preset", preset.strip(), "-crf", str(crf), "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart", "-map_metadata", "-1", "-f", "mp4",
+        ]
+
+    return _export_media(args, output_path, timeout_seconds=timeout_seconds, ffmpeg_bin=ffmpeg_bin)
+
+
+def render_image_clip(
+    image_path: pathlib.Path | str,
+    output_path: pathlib.Path | str,
+    *,
+    duration_sec: float,
+    width: int,
+    height: int,
+    fps: int = 30,
+    fit_mode: str = "cover",
+    crf: int = 20,
+    preset: str = "medium",
+    timeout_seconds: float = 120.0,
+    ffmpeg_bin: str = "ffmpeg",
+) -> pathlib.Path:
+    """将单张本地静图转为指定时长、画幅与帧率的无声 H.264 (yuv420p) MP4 片段并原子落盘。
+
+    依赖：系统 ``ffmpeg``。默认不包含音轨（``-an``），可直接送入 ``concatenate_videos`` 或 ``mux_video_audio``。
+    """
+    src = _require_media_file(image_path)
+    duration_sec = _bounded_number("duration_sec", duration_sec, 0.01)
+    _validate_video_canvas(width, height, fps, fit_mode, crf, preset)
+    if pathlib.Path(output_path).suffix.lower() != ".mp4":
+        raise InputInvalidError("render_image_clip output requires an .mp4 path")
+
+    vfilter = _video_fit_filter(width, height, fps, fit_mode)
+    args = [
+        "-loop", "1",
+        "-i", str(src),
+        "-t", f"{duration_sec:.6f}",
+        "-vf", vfilter,
+        "-r", str(fps),
+        "-c:v", "libx264",
+        "-preset", preset.strip(),
+        "-crf", str(crf),
+        "-pix_fmt", "yuv420p",
+        "-an",
+        "-movflags", "+faststart",
+        "-map_metadata", "-1",
+        "-f", "mp4",
+    ]
+    return _export_media(args, output_path, timeout_seconds=timeout_seconds, ffmpeg_bin=ffmpeg_bin)
+
+
+def mux_video_audio(
+    video_path: pathlib.Path | str,
+    audio_path: pathlib.Path | str | None,
+    output_path: pathlib.Path | str,
+    *,
+    mismatch_policy: str = "pad_audio",
+    duration_tolerance_sec: float = 0.25,
+    audio_bitrate: str = "192k",
+    sample_rate: int = 48_000,
+    channels: int = 2,
+    timeout_seconds: float = 180.0,
+    ffmpeg_bin: str = "ffmpeg",
+    ffprobe_bin: str = "ffprobe",
+) -> pathlib.Path:
+    """将视频流（无损直通）与独立音轨封装为 H.264/AAC MP4 并原子落盘。
+
+    源音轨规则：始终丢弃 ``video_path`` 原有音轨，仅保留其第一条视频流并用 ``audio_path`` 替换；
+    若 ``audio_path`` 为 ``None``，自动生成与视频等长的静音 AAC 音轨。
+
+    音画时长不一致处理策略（``mismatch_policy``）：
+    - ``'pad_audio'``（默认，以视频时长为准）：音频短于视频时尾部补静音，长于视频时按视频时长截断。
+    - ``'shortest'``：以视频和音频中较短一方结束，不补静音。
+    - ``'error'``：先用 ``ffprobe`` 核对时长差，超过 ``duration_tolerance_sec`` 时抛 ``InputInvalidError``。
+    """
+    v_src = _require_media_file(video_path)
+    if mismatch_policy not in ("pad_audio", "shortest", "error"):
+        raise InputInvalidError("mismatch_policy must be 'pad_audio', 'shortest', or 'error'")
+    duration_tolerance_sec = _bounded_number("duration_tolerance_sec", duration_tolerance_sec, 0.0)
+    _audio_format(sample_rate, channels)
+    if not isinstance(audio_bitrate, str) or not audio_bitrate.strip():
+        raise InputInvalidError("audio_bitrate must be a non-empty string")
+    if pathlib.Path(output_path).suffix.lower() != ".mp4":
+        raise InputInvalidError("mux_video_audio output requires an .mp4 path")
+
+    layout = "mono" if channels == 1 else "stereo"
+
+    if audio_path is None:
+        args = [
+            "-i", str(v_src),
+            "-f", "lavfi", "-i", f"anullsrc=r={sample_rate}:cl={layout}",
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "copy",
+            "-c:a", "aac", "-b:a", audio_bitrate.strip(),
+            "-ar", str(sample_rate), "-ac", str(channels),
+            "-shortest",
+            "-movflags", "+faststart", "-map_metadata", "-1", "-f", "mp4",
+        ]
+        return _export_media(args, output_path, timeout_seconds=timeout_seconds, ffmpeg_bin=ffmpeg_bin)
+
+    a_src = _require_media_file(audio_path)
+    if mismatch_policy == "error":
+        v_info = probe_media(v_src, timeout_seconds=min(30.0, timeout_seconds), ffprobe_bin=ffprobe_bin)
+        a_info = probe_audio(a_src, timeout_seconds=min(30.0, timeout_seconds), ffprobe_bin=ffprobe_bin)
+        v_dur = float(v_info.get("duration_sec") or 0.0)
+        a_dur = float(a_info.get("duration_sec") or 0.0)
+        if abs(v_dur - a_dur) > duration_tolerance_sec:
+            raise InputInvalidError(
+                f"video/audio duration mismatch ({v_dur:.3f}s vs {a_dur:.3f}s) exceeds tolerance {duration_tolerance_sec:.3f}s"
+            )
+
+    args = [
+        "-i", str(v_src),
+        "-i", str(a_src),
+        "-map", "0:v:0", "-map", "1:a:0",
+        "-c:v", "copy",
+        "-c:a", "aac", "-b:a", audio_bitrate.strip(),
+        "-ar", str(sample_rate), "-ac", str(channels),
+    ]
+    if mismatch_policy in ("pad_audio", "error"):
+        args += ["-af", "apad"]
+    args += ["-shortest", "-movflags", "+faststart", "-map_metadata", "-1", "-f", "mp4"]
     return _export_media(args, output_path, timeout_seconds=timeout_seconds, ffmpeg_bin=ffmpeg_bin)
 
 
