@@ -178,3 +178,215 @@ def fit_text_in_box(
         if fits or size == min_size:
             return TextFit(font_size=size, ink_box=ink_box, fits=fits)
     raise AssertionError("validated size range is non-empty")
+
+
+class CardDensityAudit(TypedDict):
+    size: Size
+    span: float
+    bottom_dead: float
+    max_gap: float
+    fill: float
+    bands: list[float]
+    passed: bool
+    problems: list[str]
+
+
+def plan_margin_crop(
+    size: Size,
+    *,
+    top: int = 0,
+    right: int = 0,
+    bottom: int = 0,
+    left: int = 0,
+) -> Box:
+    """按四边裁切像素数计算半开裁切框 ``(left, top, right, bottom)``，无 I/O。
+
+    常用于去除底边/顶边水印或留白。任一裁切量为负或结果宽高非正时抛 ``InputInvalidError``。
+    """
+    if len(size) != 2 or any(type(side) is not int or side <= 0 for side in size):
+        raise InputInvalidError("size must contain two positive integers")
+    if any(type(margin) is not int or margin < 0 for margin in (top, right, bottom, left)):
+        raise InputInvalidError("crop margins must be non-negative integers")
+    w, h = size
+    x0, y0, x1, y1 = left, top, w - right, h - bottom
+    if x1 <= x0 or y1 <= y0:
+        raise InputInvalidError("crop margins leave an empty image region")
+    return (x0, y0, x1, y1)
+
+
+def plan_grid_layout(
+    canvas_size: Size,
+    count: int,
+    *,
+    cols: int | None = None,
+    padding: int = 0,
+    gap: int = 0,
+) -> list[Box]:
+    """为多图拼图计算等尺寸网格单元的半开目标框列表 ``[(x0, y0, x1, y1), ...]``，无 I/O。
+
+    输入：画布尺寸 ``canvas_size``、图片数量 ``count``（正整数）、可选列数 ``cols``、外边距 ``padding`` 与单元间距 ``gap``。
+    输出：长度为 ``count`` 的单元格像素框列表（从左到右、从上到下）。
+    失败：参数非法或剩余空间不足以容纳单元格时抛 ``InputInvalidError``。
+    """
+    if len(canvas_size) != 2 or any(type(side) is not int or side <= 0 for side in canvas_size):
+        raise InputInvalidError("canvas_size must contain two positive integers")
+    if type(count) is not int or count <= 0:
+        raise InputInvalidError("count must be a positive integer")
+    if cols is not None and (type(cols) is not int or cols <= 0):
+        raise InputInvalidError("cols must be a positive integer when provided")
+    if any(type(v) is not int or v < 0 for v in (padding, gap)):
+        raise InputInvalidError("padding and gap must be non-negative integers")
+
+    num_cols = cols if cols is not None else math.ceil(math.sqrt(count))
+    num_rows = math.ceil(count / num_cols)
+    cw, ch = canvas_size
+    avail_w = cw - 2 * padding - gap * (num_cols - 1)
+    avail_h = ch - 2 * padding - gap * (num_rows - 1)
+    cell_w = avail_w // num_cols
+    cell_h = avail_h // num_rows
+    if cell_w <= 0 or cell_h <= 0:
+        raise InputInvalidError("canvas_size is too small for requested grid layout")
+
+    boxes: list[Box] = []
+    for idx in range(count):
+        row, col = divmod(idx, num_cols)
+        x0 = padding + col * (cell_w + gap)
+        y0 = padding + row * (cell_h + gap)
+        boxes.append((x0, y0, x0 + cell_w, y0 + cell_h))
+    return boxes
+
+
+def audit_card_density(
+    image_source: bytes | str | pathlib.Path,
+    *,
+    min_span: float = 0.80,
+    max_dead_band: float = 0.15,
+    edge_tol: int = 12,
+    row_edge_frac: float = 0.006,
+    max_pixels: int = 16_000_000,
+) -> CardDensityAudit:
+    """按横向边缘密度对图文卡片成图做确定性质检（检测死空白、中段空洞与头重脚轻）。
+
+    输入：图像字节或文件路径 ``image_source``；可选纵向跨度下限 ``min_span``、最大空白带占比 ``max_dead_band``、
+    边缘灰度差阈值 ``edge_tol``、行有效边缘占比 ``row_edge_frac`` 与像素预算 ``max_pixels``。
+    输出：``CardDensityAudit``，含 ``size``、``span``、``bottom_dead``、``max_gap``、``fill``、
+    4 段密度 ``bands``、``passed`` 与 ``problems``。
+    依赖：仅需 Pillow（不依赖 numpy）；无文件写入。
+    """
+    if not (isinstance(min_span, (int, float)) and not isinstance(min_span, bool) and 0.0 <= float(min_span) <= 1.0):
+        raise InputInvalidError("min_span must be within [0, 1]")
+    if not (
+        isinstance(max_dead_band, (int, float))
+        and not isinstance(max_dead_band, bool)
+        and 0.0 <= float(max_dead_band) <= 1.0
+    ):
+        raise InputInvalidError("max_dead_band must be within [0, 1]")
+    if type(edge_tol) is not int or not 0 <= edge_tol <= 255:
+        raise InputInvalidError("edge_tol must be an integer in [0, 255]")
+    if not (
+        isinstance(row_edge_frac, (int, float))
+        and not isinstance(row_edge_frac, bool)
+        and 0.0 <= float(row_edge_frac) <= 1.0
+    ):
+        raise InputInvalidError("row_edge_frac must be within [0, 1]")
+    if type(max_pixels) is not int or max_pixels <= 0:
+        raise InputInvalidError("max_pixels must be a positive integer")
+
+    try:
+        from PIL import Image, ImageChops
+    except ImportError as exc:
+        raise SourceUnavailableError("card density audit requires Pillow") from exc
+
+    try:
+        if isinstance(image_source, bytes):
+            if not image_source:
+                raise InputInvalidError("image_source bytes must be non-empty")
+            opened = Image.open(io.BytesIO(image_source))
+        elif isinstance(image_source, (str, pathlib.Path)):
+            path = pathlib.Path(image_source)
+            if not path.is_file():
+                raise InputInvalidError(f"image file not found: {path}")
+            opened = Image.open(path)
+        else:
+            raise InputInvalidError("image_source must be bytes, str, or Path")
+
+        with opened as img:
+            w, h = img.size
+            if w < 2 or h < 4:
+                raise InputInvalidError("image must be at least 2x4 pixels for density audit")
+            if w * h > max_pixels:
+                raise BudgetExceededError("image exceeds max_pixels")
+            gray = img.convert("L")
+    except (BudgetExceededError, InputInvalidError):
+        raise
+    except Image.DecompressionBombError as exc:
+        raise BudgetExceededError("image exceeds Pillow's safety limit") from exc
+    except (OSError, ValueError) as exc:
+        raise InputInvalidError(f"invalid image_source: {exc}") from exc
+
+    diff = ImageChops.difference(gray.crop((0, 0, w - 1, h)), gray.crop((1, 0, w, h)))
+    edge_mask = diff.point(lambda p: 1 if p > edge_tol else 0)
+    raw = edge_mask.tobytes()
+    row_stride = w - 1
+    threshold_edges = row_stride * float(row_edge_frac)
+
+    has_content = [
+        sum(raw[y * row_stride : (y + 1) * row_stride]) > threshold_edges
+        for y in range(h)
+    ]
+    content_rows = sum(has_content)
+    fill = content_rows / h
+
+    if content_rows:
+        first = next(i for i, flag in enumerate(has_content) if flag)
+        last = h - 1 - next(i for i, flag in enumerate(reversed(has_content)) if flag)
+        span = (last - first + 1) / h
+    else:
+        first, last, span = 0, 0, 0.0
+
+    bottom_empty = 0
+    for flag in reversed(has_content):
+        if flag:
+            break
+        bottom_empty += 1
+    bottom_dead = bottom_empty / h
+
+    max_gap = 0
+    if content_rows:
+        cur = 0
+        for flag in has_content[first : last + 1]:
+            if not flag:
+                cur += 1
+                if cur > max_gap:
+                    max_gap = cur
+            else:
+                cur = 0
+    max_gap_frac = max_gap / h
+
+    bands: list[float] = []
+    for b in range(4):
+        start = int(b * h / 4)
+        end = int((b + 1) * h / 4)
+        band_len = max(1, end - start)
+        bands.append(round(sum(has_content[start:end]) / band_len, 2))
+
+    problems: list[str] = []
+    if bottom_dead > float(max_dead_band):
+        problems.append(f"bottom_dead_band:{bottom_dead:.3f}>{float(max_dead_band):.3f}")
+    if max_gap_frac > float(max_dead_band):
+        problems.append(f"middle_dead_gap:{max_gap_frac:.3f}>{float(max_dead_band):.3f}")
+    if span < float(min_span):
+        problems.append(f"low_vertical_span:{span:.3f}<{float(min_span):.3f}")
+    if bands[3] < 0.10 and bands[0] > 0.30:
+        problems.append("top_heavy_layout")
+
+    return CardDensityAudit(
+        size=(w, h),
+        span=round(span, 3),
+        bottom_dead=round(bottom_dead, 3),
+        max_gap=round(max_gap_frac, 3),
+        fill=round(fill, 3),
+        bands=bands,
+        passed=not problems,
+        problems=problems,
+    )

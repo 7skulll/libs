@@ -122,4 +122,9 @@ with TemporaryDirectory() as directory:
 - `ManifestCache`、`snapshot_workspace_manifest(root, *, cache=None, max_files=50_000, max_hash_bytes=2GB) -> dict`、`diff_workspace_manifests(before, after) -> dict`：对非 Git 目录生成有界、防符号链接逃逸的 SHA-256 文件清单，按 `(dev, ino, size, mtime_ns, ctime_ns)` 复用未变文件摘要；仅在完整扫描下断言新增/删除，扫描期竞态修改显式记入 `issues`。
 - `RepeatCallGuard(limit=3, stop_after=2)`：统计单次 run 内部连续相同工具调用，第 `limit` 次拒绝并附带上次结果摘要，累计拒绝达 `stop_after` 时要求终止；一旦发生成功的写操作（`mutates_workspace=True` 且无错、非 `outcome_unknown`），立即重置该 run 的计数，避免把“改代码后重跑测试”误判为死循环。
 
+## 同步预留工具预算与文件产物检查点
+
+- `ToolBudget(*, max_calls, timeout_ms, clock=None)`：单 Run 同步预留式调用配额与单调截止时间账本。每次工具执行前调用 `admit(call_id)` 预留额度，失败或策略否决不退还；重复 `call_id` 拒批（`duplicate_call_identity`）；单调时钟超期或倒退冻结为 `time_budget_exhausted` / `clock_invalid`。纯内存无外部 I/O。
+- `artifact_fingerprint(parameters, inputs=()) -> str` / `ArtifactCheckpoints(directory)`：面向可重放本地文件产出步骤的独占写锁检查点管理器。进入上下文获取 OS 非阻塞文件锁，执行前与提交前两次校验输入指纹，复用时验证产物非符号链接且 SHA-256 完整，避免静默复用脏产物。
+
 [查看 orchestration_kit 实现](../orchestration_kit.py)

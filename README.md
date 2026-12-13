@@ -41,6 +41,8 @@
 | 解析排期日期、排期幂等键 | `libs.draft_kit.parse_iso_date`、`libs.draft_kit.schedule_key` | 解析排期日期并生成稳定记录键 | [排期记录](docs/draft.md#排期记录) |
 | 断更天数、滞留选题、排期空档 | `libs.draft_kit.compute_platform_cadence`、`libs.draft_kit.detect_stalled_items`、`libs.draft_kit.recommend_open_slots` | 分析发布节奏、滞留项和可用日期 | [节奏与空档](docs/draft.md#节奏与空档) |
 | 选题打分、七维评分 | `libs.draft_kit.score_topic_seven_dims` | 按给定维度与权重计算选题分数 | [选题评分](docs/draft.md#选题评分) |
+| 农历公历换算、传统营销节日 | `libs.draft_kit.lunar_to_solar`、`libs.draft_kit.solar_to_lunar`、`libs.draft_kit.lunar_festival_date` | 1900–2100 纯标准库离线农历换算与传统节日日期计算 | [农历与营销节点](docs/draft.md#农历与营销节点) |
+| 定时发布队列、到期项筛选、排期状态流转 | `libs.draft_kit.PublishQueue` | 基于原子 JSON 的发布队列入队、显式时刻到期计算与状态标记 | [定时发布队列](docs/draft.md#定时发布队列) |
 
 ### 内容复盘
 
@@ -79,6 +81,7 @@
 | 工具调用门禁、凭证授权 | `libs.guard_kit.evaluate_tool_call`、`libs.guard_kit.authorize_credential_use` | 检查工具或凭证调用是否符合项目策略 | [工具与凭证决策](docs/guard.md#工具与凭证决策) |
 | 检测密钥、敏感数据脱敏、审计日志 | `libs.guard_kit.scan_secrets`、`libs.guard_kit.redact_secrets` | 脱敏敏感内容并生成审计事件 | [脱敏与审计](docs/guard.md#脱敏与审计) |
 | 虚拟工作区路径投影、出口防泄露、写操作不可逆分级、失败八类分类、Skill 包校验 | `libs.guard_kit.guard_outbound_payload`、`libs.guard_kit.grade_write_intent`、`libs.guard_kit.classify_tool_failure`、`libs.guard_kit.validate_skill_archive` | 阻断真实路径泄露、按不可逆性分级写入、禁止 `outcome_unknown` 盲目重试、纯内存校验 Skill 包 | [公开接口](docs/guard.md#公开接口) |
+| 公开发布文案防泄露、`.env` 真值回扫、AI 自曝提醒 | `libs.guard_kit.scan_public_copy`、`libs.guard_kit.redact_public_copy`、`libs.guard_kit.load_sensitive_env_literals` | 分级拦截公开文案里的密钥/私网 IP/内网域名/绝对路径，并对 AI 自曝措辞做非阻断提醒 | [公开接口](docs/guard.md#公开接口) |
 
 ### 多 Agent 与长程编排
 
@@ -90,6 +93,7 @@
 | Git Worktree 隔离、并行分支、合并冲突预检 | `libs.orchestration_kit.create_task_worktree`、`libs.orchestration_kit.check_merge_cleanliness`、`libs.orchestration_kit.detect_branch_overlaps` | 为并行编码 Agent 分配独立 worktree，只读预检多分支重叠与合并冲突 | [Git Worktree 隔离](docs/orchestration.md#git-worktree-隔离) |
 | 文件所有权隔离、越界检查、停滞与死循环检测 | `libs.orchestration_kit.validate_scope_isolation`、`libs.orchestration_kit.verify_worktree_scope`、`libs.orchestration_kit.detect_orchestration_stall` | 派单前防文件范围重叠、交付后验越界，检测死锁与重复失败循环 | [文件所有权与停滞检测](docs/orchestration.md#文件所有权与停滞检测) |
 | 增量工作区 SHA-256 快照、非 Git 文件差异、单 Run 重复调用防循环 | `libs.orchestration_kit.snapshot_workspace_manifest`、`libs.orchestration_kit.diff_workspace_manifests`、`libs.orchestration_kit.RepeatCallGuard` | 复用未变文件摘要做有界目录 diff；单 Run 连续相同调用拒绝且写操作后自动重置 | [增量工作区清单与单 Run 防循环守卫](docs/orchestration.md#增量工作区清单与单-run-防循环守卫) |
+| 单 Run 工具配额、单调截止时间、多文件产物检查点 | `libs.orchestration_kit.ToolBudget`、`libs.orchestration_kit.artifact_fingerprint`、`libs.orchestration_kit.ArtifactCheckpoints` | 同步预留工具调用额度与单调超时控制；独占锁校验输入/产物指纹实现可重放断点续跑 | [同步预留工具预算与文件产物检查点](docs/orchestration.md#同步预留工具预算与文件产物检查点) |
 
 ### 测试验证与 AI 评测
 
@@ -124,6 +128,7 @@
 | 多轨混音、BGM 闪避、音轨拼接、保音高变速 | `libs.media_kit.mix_audio_tracks`、`libs.media_kit.concatenate_audio`、`libs.media_kit.change_audio_tempo` | 按明确时间线处理本地音轨 | [声音处理](docs/media.md#声音处理) |
 | 色键、绿幕合成、背景替换 | `libs.media_kit.composite_chroma_key` | 将指定颜色变透明并合成到图像或视频背景 | [色键合成](docs/media.md#色键合成) |
 | 视频拼接、静图转视频、音视频封装 | `libs.media_kit.concatenate_videos`、`libs.media_kit.render_image_clip`、`libs.media_kit.mux_video_audio` | 统一规格后拼接多段视频、将静图转为视频片段、封装独立音轨 | [视频装配](docs/media.md#视频装配) |
+| 分镜字幕对齐、竖横画幅模糊/焦点转换、说话人硬切 Pan、音频互相关偏移 | `libs.media_kit.align_storyboard_timing`、`libs.media_kit.build_reframe_filter`、`libs.media_kit.build_pan_crop_expr`、`libs.media_kit.find_audio_offset` | 按台词时间戳对齐镜头时长，构建模糊填充/焦点裁切与硬切滤镜，FFT 定位音频偏移 | [分镜对齐、画幅转换、说话人硬切与音频偏移](docs/media.md#分镜对齐画幅转换说话人硬切与音频偏移) |
 
 ### 图像、文档与文字制作
 
@@ -132,10 +137,12 @@
 | 画幅、裁切框、焦点、补边 | `libs.image_kit.plan_image_fit` | 计算图像或视频的等比适配几何 | [画幅适配](docs/image.md#画幅适配) |
 | 图片压缩、字节上限、JPEG、WebP | `libs.image_kit.encode_image_to_limit` | 为单图选择达标的编码质量 | [限额编码](docs/image.md#限额编码) |
 | 卡片文字溢出、字体、字号 | `libs.image_kit.fit_text_in_box` | 用给定字体测量并寻找可容纳字幕或排版文字的字号 | [文字适配](docs/image.md#文字适配) |
+| 卡片死空白质检、视觉密度、边距去水印裁切、拼图网格 | `libs.image_kit.audit_card_density`、`libs.image_kit.plan_margin_crop`、`libs.image_kit.plan_grid_layout` | 按横向边缘密度检出底部死空白与中段空洞；规划边距裁切框与 N 宫格拼图布局 | [卡片死空白质检](docs/image.md#卡片死空白质检) |
 | PDF 截图、PDF 页面、坐标裁图 | `libs.document_kit.render_pdf_region` | 将指定页或矩形区域渲染成 PNG | [PDF 区域渲染](docs/document.md#pdf-区域渲染) |
 | Markdown 大纲、标题树、列表层级 | `libs.document_kit.parse_markdown_outline` | 提取文档结构供导图、导航或后续渲染使用 | [Markdown 大纲](docs/document.md#markdown-大纲) |
 | 多格式文档解析、PDF/Word/Excel 文本块、表头展平 | `libs.document_kit.parse_document` | 将 TXT/MD/PDF/DOCX/XLSX 解析为带标题层级与页码的结构化文本块 | [多格式结构化文档解析](docs/document.md#多格式结构化文档解析) |
 | 字数、中英混排、文案长度 | `libs.content_kit.count_text`、`libs.content_kit.check_text_length` | 统计指定口径并校验长度区间 | [文字计数与检查](docs/content.md#中英混排计数) |
+| AI 味检测、去 AI 味自检、公众号/富文本 HTML 合规检查 | `libs.content_kit.score_ai_style`、`libs.content_kit.lint_rich_html` | 对中文/Markdown 文案做启发式 AI 味评分，校验内联样式 HTML 与 `<span leaf>` 规范 | [AI 味启发式检测](docs/content.md#ai-味启发式检测) |
 
 ## 引入与运行
 

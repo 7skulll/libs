@@ -2328,3 +2328,223 @@ def check_shot_variation(
             src_run = 0
 
     return {"ok": len(warnings) == 0, "warnings": warnings}
+
+
+# ---------------------------------------------------------------------------
+# 9. Storyboard Alignment, Reframe Filters, Speaker Pan & Audio Offset
+# ---------------------------------------------------------------------------
+
+
+def align_storyboard_timing(
+    shots: list[dict[str, Any]],
+    line_timings: dict[str, tuple[float, float]],
+    *,
+    min_shot_duration: float = 2.5,
+    line_gap: float = 0.25,
+    total_audio_duration: float | None = None,
+) -> list[dict[str, Any]]:
+    """根据台词时间戳（如 SRT 解析结果）重建每个分镜的 ``start_sec`` / ``end_sec`` / ``duration_sec``。
+
+    输入：``shots`` 列表（每项可含 ``lines: list[str]``）与 ``line_timings``（``line_id -> (start_sec, end_sec)``）；
+    无台词镜头自动衔接前后有台词镜头的边界，尾镜不足时按 ``min_shot_duration`` 补齐。
+    输出：新构造的分镜字典列表（不修改输入），每项附加 ``start_sec``、``end_sec``、``duration_sec``。
+    副作用：无（纯计算）。
+    """
+    if not isinstance(shots, list):
+        raise InputInvalidError("shots must be a list of dicts")
+    if not isinstance(line_timings, dict):
+        raise InputInvalidError("line_timings must be a mapping of line_id -> (start, end)")
+    if min_shot_duration <= 0 or line_gap < 0:
+        raise InputInvalidError("min_shot_duration must be > 0 and line_gap >= 0")
+    if not shots:
+        return []
+
+    inferred_total = max((float(end) for _, end in line_timings.values()), default=0.0)
+    total_audio = float(total_audio_duration) if total_audio_duration is not None else inferred_total
+
+    anchor_starts: list[float | None] = [None] * len(shots)
+    anchor_ends: list[float | None] = [None] * len(shots)
+
+    for idx, shot in enumerate(shots):
+        if not isinstance(shot, dict):
+            raise InputInvalidError(f"shots[{idx}] must be a dict")
+        line_ids = shot.get("lines") or []
+        matched = [line_timings[lid] for lid in line_ids if lid in line_timings]
+        if matched:
+            anchor_starts[idx] = min(float(s) for s, _ in matched)
+            anchor_ends[idx] = max(float(e) for _, e in matched) + float(line_gap)
+
+    for idx in range(len(shots)):
+        if anchor_starts[idx] is None:
+            prev_end = next(
+                (anchor_ends[j] for j in range(idx - 1, -1, -1) if anchor_ends[j] is not None),
+                None,
+            )
+            nxt_start = next(
+                (anchor_starts[j] for j in range(idx + 1, len(shots)) if anchor_starts[j] is not None),
+                None,
+            )
+            start = 0.0 if prev_end is None else prev_end
+            if nxt_start is not None and nxt_start > start:
+                end = nxt_start
+            elif total_audio > start:
+                end = min(start + float(min_shot_duration), total_audio)
+            else:
+                end = start + float(min_shot_duration)
+            anchor_starts[idx] = start
+            anchor_ends[idx] = end
+
+    aligned: list[dict[str, Any]] = []
+    cursor = 0.0
+    for idx, shot in enumerate(shots):
+        raw_start = anchor_starts[idx] if anchor_starts[idx] is not None else cursor
+        start = max(cursor, float(raw_start))
+        raw_end = anchor_ends[idx] if anchor_ends[idx] is not None else (start + float(min_shot_duration))
+        end = max(start + 0.05, float(raw_end))
+        cursor = end
+        item = dict(shot)
+        item["start_sec"] = round(start, 3)
+        item["end_sec"] = round(end, 3)
+        item["duration_sec"] = round(end - start, 3)
+        aligned.append(item)
+    return aligned
+
+
+def build_reframe_filter(
+    source_size: tuple[int, int],
+    target_size: tuple[int, int],
+    *,
+    mode: str = "blur",
+    focus: tuple[float, float] = (0.5, 0.5),
+    blur_sigma: int = 24,
+) -> str:
+    """构建视频竖横画幅智能转换的 FFmpeg ``-vf`` 滤镜字符串，纯计算无 I/O。
+
+    - ``mode="blur"``：原画完整居中 + 放大裁切并高斯模糊的自身作为背景，无黑边。
+    - ``mode="crop"``：按归一化焦点 ``focus=(fx, fy)`` 裁切为目标比例的偶数像素框再缩放。
+    """
+    for field, dims in (("source_size", source_size), ("target_size", target_size)):
+        if len(dims) != 2 or any(type(v) is not int or v <= 0 for v in dims):
+            raise InputInvalidError(f"{field} must contain two positive integers")
+    sw, sh = source_size
+    ow, oh = target_size
+    if ow % 2 != 0 or oh % 2 != 0:
+        raise InputInvalidError("target_size dimensions must be even integers for video encoding")
+    if mode == "blur":
+        if type(blur_sigma) is not int or blur_sigma <= 0:
+            raise InputInvalidError("blur_sigma must be a positive integer")
+        return (
+            f"split=2[bg][fg];"
+            f"[bg]scale={ow}:{oh}:force_original_aspect_ratio=increase,"
+            f"crop={ow}:{oh},gblur=sigma={blur_sigma}[bgb];"
+            f"[fg]scale={ow}:{oh}:force_original_aspect_ratio=decrease[fgs];"
+            f"[bgb][fgs]overlay=(W-w)/2:(H-h)/2,setsar=1"
+        )
+    if mode == "crop":
+        if len(focus) != 2 or any(
+            isinstance(v, bool) or not isinstance(v, (int, float)) or not 0.0 <= float(v) <= 1.0
+            for v in focus
+        ):
+            raise InputInvalidError("focus must be two floats in [0.0, 1.0]")
+        fx, fy = float(focus[0]), float(focus[1])
+        target_ar = ow / oh
+        src_ar = sw / sh
+        if src_ar > target_ar:
+            cw, ch = sh * target_ar, float(sh)
+        else:
+            cw, ch = float(sw), sw / target_ar
+        even_w = max(2, int(round(cw / 2.0)) * 2)
+        even_h = max(2, int(round(ch / 2.0)) * 2)
+        x_expr = f"min(max(0\\,{fx:.4f}*iw-{even_w}/2)\\,iw-{even_w})"
+        y_expr = f"min(max(0\\,{fy:.4f}*ih-{even_h}/2)\\,ih-{even_h})"
+        return f"crop={even_w}:{even_h}:{x_expr}:{y_expr},scale={ow}:{oh},setsar=1"
+    raise InputInvalidError(f"unsupported reframe mode: {mode!r}; expected 'blur' or 'crop'")
+
+
+def build_pan_crop_expr(
+    segments: list[dict[str, Any]],
+    position_map: dict[str, int],
+) -> str:
+    """为多说话人硬切镜头生成 FFmpeg ``crop`` 滤镜的 ``x`` 时间表达式，纯计算无 I/O。
+
+    输入：按时间升序排列的 ``segments``（每项含 ``speaker`` 与 ``end`` 秒数）和 ``position_map``（``speaker -> x_px``）。
+    输出：可直接填入 ``crop=W:H:x='EXPR':y=0`` 的嵌套 ``if(lt(t\\,...))`` 表达式。
+    """
+    if not isinstance(segments, list) or not segments:
+        raise InputInvalidError("segments must be a non-empty list")
+    if not isinstance(position_map, dict) or not position_map:
+        raise InputInvalidError("position_map must be a non-empty mapping")
+
+    prev_end = -1.0
+    validated: list[tuple[float, int]] = []
+    for idx, seg in enumerate(segments):
+        if not isinstance(seg, dict):
+            raise InputInvalidError(f"segments[{idx}] must be a dict")
+        speaker = seg.get("speaker")
+        if speaker not in position_map:
+            raise InputInvalidError(f"segments[{idx}] speaker {speaker!r} not in position_map")
+        pos = position_map[speaker]
+        if type(pos) is not int or pos < 0:
+            raise InputInvalidError(f"position_map[{speaker!r}] must be a non-negative integer")
+        try:
+            end_s = float(seg["end"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise InputInvalidError(f"segments[{idx}] requires numeric 'end'") from exc
+        if end_s <= prev_end:
+            raise InputInvalidError(f"segments[{idx}].end ({end_s}) must be strictly increasing")
+        prev_end = end_s
+        validated.append((end_s, pos))
+
+    expr = str(validated[-1][1])
+    for end_s, pos in reversed(validated[:-1]):
+        expr = f"if(lt(t\\,{end_s:.4f})\\,{pos}\\,{expr})"
+    return expr
+
+
+def find_audio_offset(
+    clip_samples: Any,
+    source_samples: Any,
+    sample_rate: int,
+    *,
+    window_offset_sec: float = 0.0,
+) -> dict[str, Any]:
+    """通过 FFT 互相关定位短音频片段在长源音频中的时间偏移（秒）。
+
+    输入：一维数值采样序列 ``clip_samples``、``source_samples``，正整数 ``sample_rate``（Hz）与窗口起始偏移 ``window_offset_sec``。
+    输出：``{offset_sec, offset_in_window_sec, peak_correlation, sample_rate}``。
+    依赖：可选 ``numpy``（未安装抛 ``SourceUnavailableError``）；无文件 I/O。
+    """
+    if type(sample_rate) is not int or sample_rate <= 0:
+        raise InputInvalidError("sample_rate must be a positive integer")
+    try:
+        import numpy as np
+    except ImportError as exc:
+        raise SourceUnavailableError("find_audio_offset requires numpy") from exc
+
+    clip = np.asarray(clip_samples, dtype=np.float32).reshape(-1)
+    src = np.asarray(source_samples, dtype=np.float32).reshape(-1)
+    if clip.size == 0 or src.size == 0:
+        raise InputInvalidError("clip_samples and source_samples must be non-empty")
+    if clip.size > src.size:
+        raise InputInvalidError("clip_samples length cannot exceed source_samples length")
+
+    clip_norm = (clip - float(clip.mean())) / (float(clip.std()) + 1e-9)
+    src_norm = (src - float(src.mean())) / (float(src.std()) + 1e-9)
+
+    n = int(src_norm.size + clip_norm.size)
+    fft_size = 1
+    while fft_size < n:
+        fft_size *= 2
+
+    spec_src = np.fft.rfft(src_norm, fft_size)
+    spec_clip = np.fft.rfft(clip_norm[::-1], fft_size)
+    corr = np.fft.irfft(spec_src * spec_clip, fft_size)[: n - 1]
+    peak_idx = int(np.argmax(corr))
+    offset_in_window = (peak_idx - (clip_norm.size - 1)) / float(sample_rate)
+    abs_offset = float(window_offset_sec) + offset_in_window
+    return {
+        "offset_sec": round(abs_offset, 4),
+        "offset_in_window_sec": round(offset_in_window, 4),
+        "peak_correlation": round(float(corr[peak_idx]), 4),
+        "sample_rate": sample_rate,
+    }

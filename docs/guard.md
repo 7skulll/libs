@@ -42,6 +42,8 @@
 - `is_sensitive_config_path(relative) -> bool` / `grade_write_intent(tool_name, arguments, workspace_root) -> dict` — 按不可逆性分级文件写入（新建普通文件放行，覆盖/补丁/越界/敏感钩子配置路径要求审批）
 - `classify_tool_failure(code, *, attempt=None, details=None) -> dict` — 标准八类工具调用失败分类（`outcome_unknown` 明确标记 `retryable=False`）
 - `validate_skill_archive(filename, data, *, max_bytes=2MB, max_entries=100, max_skill_md_bytes=64KB) -> dict` — 纯内存校验 `SKILL.md` 与技能 ZIP 包，防 zip-bomb/zip-slip/符号链接并计算确定性 SHA-256
+- `load_sensitive_env_literals(env_path, *, min_length=6) -> list[str]` — 显式读取 `.env` 中敏感键的字面值供出站文案扫描
+- `scan_public_copy(text, *, env_literals=(), extra_internal_domains=(), extra_block_patterns=()) -> dict` / `redact_public_copy(text, *, env_literals=(), extra_internal_domains=(), replacement="[REDACTED]", only_blocked=True) -> tuple[str, list[dict]]` — 公开发布文案分级防泄露扫描（`BLOCK` 级硬拦密钥/私网 IP/内网域名/绝对路径/env 键与真值；`WARN` 级仅提醒 AI 自曝与模型名）与脱敏替换
 
 ## 组合示例
 

@@ -8,18 +8,23 @@
 """
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
+from contextlib import contextmanager
 import copy
 import errno
 import fnmatch
 import hashlib
 import heapq
 import json
+import math
 import os
 import pathlib
 import re
 import stat
 import subprocess
+import tempfile
 from threading import Lock
+import time
 import uuid
 from datetime import datetime, timedelta
 from typing import Any, Literal, Sequence
@@ -1619,6 +1624,292 @@ class RepeatCallGuard:
             )
 
 
+class ToolBudget:
+    """单 Run 同步预留式工具调用配额与单调截止时间账本，纯内存无外部 I/O。
+
+    语义：
+    - 每次工具执行前必须同步调用 ``admit(call_id)`` 预留额度；执行失败或策略否决不退还额度；
+    - 截止时间基于单调时钟持续计时（含模型思考阶段），时钟倒退或非有限值直接冻结为 ``clock_invalid``；
+    - 同一 ``call_id`` 重复提交不会重置额度，而是拒绝并返回 ``duplicate_call_identity``。
+    """
+
+    def __init__(
+        self,
+        *,
+        max_calls: int,
+        timeout_ms: int,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        if type(max_calls) is not int or not 0 <= max_calls <= 10_000:
+            raise InputInvalidError("max_calls must be an integer in [0, 10000]")
+        if type(timeout_ms) is not int or not 1 <= timeout_ms <= 3_600_000:
+            raise InputInvalidError("timeout_ms must be an integer in [1, 3600000]")
+        self._clock: Callable[[], float] = clock if clock is not None else (lambda: time.monotonic() * 1000.0)
+        now = float(self._clock())
+        if not math.isfinite(now):
+            raise InputInvalidError("budget clock returned a non-finite value")
+        self._last_now = now
+        self._deadline = now + float(timeout_ms)
+        self._limit = max_calls
+        self._calls: dict[str, str] = {}
+        self._reason: str | None = None
+        self._finished = False
+        self._admitted = 0
+        self._rejected = 0
+        self._succeeded = 0
+        self._failed = 0
+
+    def expire(self) -> str | None:
+        if self._reason is not None:
+            return self._reason
+        now = float(self._clock())
+        if not math.isfinite(now) or now < self._last_now:
+            self._reason = "clock_invalid"
+        elif now >= self._deadline:
+            self._reason = "time_budget_exhausted"
+        self._last_now = now
+        return self._reason
+
+    def remaining_ms(self) -> int:
+        if self.expire() is not None:
+            return 0
+        return max(0, math.ceil(self._deadline - self._last_now))
+
+    def admit(self, call_id: str) -> dict[str, Any]:
+        """在工具执行前同步检查并预留一次调用配额。"""
+        self.expire()
+        if self._reason is None:
+            if not isinstance(call_id, str) or not call_id.strip() or len(call_id) > 512:
+                self._reason = "missing_call_identity"
+            elif call_id in self._calls:
+                self._reason = "duplicate_call_identity"
+            elif len(self._calls) >= self._limit:
+                self._reason = "call_budget_exhausted"
+        if self._reason is not None:
+            self._rejected += 1
+            return {"allowed": False, "reason": self._reason}
+        self._calls[call_id] = "pending"
+        self._admitted += 1
+        return {"allowed": True}
+
+    def settle(self, call_id: str, *, failed: bool = False) -> bool:
+        """结算一笔 ``pending`` 状态的预留调用；失败不退还配额。"""
+        if self._calls.get(call_id) != "pending":
+            return False
+        self._calls[call_id] = "failed" if failed else "succeeded"
+        if failed:
+            self._failed += 1
+        else:
+            self._succeeded += 1
+        if self._finished:
+            self._calls.pop(call_id, None)
+        return True
+
+    def finish(self) -> None:
+        """结束当前 Run，冻结后续新调用。"""
+        self.expire()
+        if self._reason is None:
+            self._reason = "run_finished"
+        self._finished = True
+        for cid in [k for k, v in self._calls.items() if v != "pending"]:
+            self._calls.pop(cid, None)
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "admitted": self._admitted,
+            "rejected": self._rejected,
+            "pending": self._admitted - self._succeeded - self._failed,
+            "succeeded": self._succeeded,
+            "failed": self._failed,
+            "stop_reason": self._reason,
+        }
+
+
+_CHECKPOINT_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,79}$")
+_CHECKPOINT_HASH_RE = re.compile(r"^[a-f0-9]{64}$")
+_CHECKPOINT_ARTIFACT_RE = re.compile(r"^[a-f0-9]{32}\.[a-z0-9]{1,10}$")
+_CHECKPOINT_SUFFIX_RE = re.compile(r"^\.[a-z0-9]{1,10}$")
+
+
+def _sha256_file(path: pathlib.Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def artifact_fingerprint(
+    parameters: Mapping[str, Any],
+    inputs: Sequence[pathlib.Path | str] = (),
+) -> str:
+    """对参数字典与输入文件字节内容（而非 mtime）计算确定性 SHA-256 指纹。"""
+    if not isinstance(parameters, Mapping):
+        raise InputInvalidError("parameters must be a mapping")
+    digests: list[str] = []
+    for raw_path in inputs:
+        p = pathlib.Path(raw_path)
+        if not p.is_file():
+            raise InputInvalidError(f"checkpoint input file not found: {p}")
+        digests.append(_sha256_file(p))
+    try:
+        encoded = json.dumps(
+            {"parameters": dict(parameters), "inputs": digests},
+            sort_keys=True,
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise InputInvalidError(f"parameters must be JSON-serializable without NaN/Inf: {exc}") from exc
+    return hashlib.sha256(encoded).hexdigest()
+
+
+@contextmanager
+def _atomic_artifact_stage(destination: pathlib.Path):
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".checkpoint-", suffix=destination.suffix, dir=destination.parent)
+    os.close(fd)
+    temporary = pathlib.Path(tmp_name)
+    try:
+        yield temporary
+        if temporary.is_symlink() or not temporary.is_file() or temporary.stat().st_size == 0:
+            raise ContractViolationError("checkpoint step produced no regular non-empty artifact")
+        with temporary.open("r+b") as out:
+            os.fsync(out.fileno())
+        os.replace(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+class ArtifactCheckpoints:
+    """可重放本地文件产出步骤的独占写锁检查点管理器。
+
+    特性：
+    - 进入上下文获取 OS 级非阻塞独占文件锁（防止并发写损坏清单）；
+    - 执行前与提交前两次核验输入指纹，检测执行期间输入被篡改；
+    - 复用时校验产物非符号链接、非空且 SHA-256 与提交记录一致。
+    仅用于可重放本地计算，不用于付费 API 或外部发布。
+    """
+
+    def __init__(self, directory: pathlib.Path | str) -> None:
+        self.directory = pathlib.Path(directory).resolve()
+        self._lock_fh: Any = None
+        self._manifest: dict[str, Any] | None = None
+
+    def __enter__(self) -> ArtifactCheckpoints:
+        if self._lock_fh is not None:
+            raise ContractViolationError("checkpoint context is already open")
+        self.directory.mkdir(parents=True, exist_ok=True)
+        lock_fh = (self.directory / "writer.lock").open("a+b")
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                lock_fh.seek(0, os.SEEK_END)
+                if lock_fh.tell() == 0:
+                    lock_fh.write(b"0")
+                    lock_fh.flush()
+                lock_fh.seek(0)
+                msvcrt.locking(lock_fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            lock_fh.close()
+            raise ContractViolationError("cannot acquire checkpoint writer lock") from exc
+        self._lock_fh = lock_fh
+        try:
+            manifest_path = self.directory / "checkpoints.json"
+            if manifest_path.exists():
+                try:
+                    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+                except (ValueError, UnicodeError) as exc:
+                    raise ContractViolationError("damaged checkpoint manifest") from exc
+            else:
+                data = {"schema": 1, "steps": {}}
+            self._validate_manifest(data)
+            self._manifest = data
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        if self._lock_fh is not None:
+            self._lock_fh.close()
+            self._lock_fh = None
+        self._manifest = None
+
+    @staticmethod
+    def _validate_manifest(data: Any) -> None:
+        if (
+            not isinstance(data, dict)
+            or type(data.get("schema")) is not int
+            or data["schema"] != 1
+            or not isinstance(data.get("steps"), dict)
+        ):
+            raise ContractViolationError("unsupported or damaged checkpoint manifest")
+        for key, record in data["steps"].items():
+            if (
+                not isinstance(key, str)
+                or not _CHECKPOINT_KEY_RE.fullmatch(key)
+                or not isinstance(record, dict)
+                or any(not isinstance(record.get(f), str) for f in ("fingerprint", "sha256", "artifact"))
+                or not _CHECKPOINT_HASH_RE.fullmatch(record["fingerprint"])
+                or not _CHECKPOINT_HASH_RE.fullmatch(record["sha256"])
+                or not _CHECKPOINT_ARTIFACT_RE.fullmatch(record["artifact"])
+            ):
+                raise ContractViolationError(f"damaged checkpoint record for step {key!r}")
+
+    def run(
+        self,
+        key: str,
+        input_fingerprint: Callable[[], str],
+        produce: Callable[[pathlib.Path], None],
+        *,
+        suffix: str = ".bin",
+    ) -> tuple[pathlib.Path, bool]:
+        """复用已校验产物或执行一次本地产出步骤，返回 ``(artifact_path, reused)``。"""
+        if self._lock_fh is None or self._manifest is None:
+            raise ContractViolationError("checkpoint writer lock is not held")
+        if not isinstance(key, str) or not _CHECKPOINT_KEY_RE.fullmatch(key):
+            raise InputInvalidError(f"invalid checkpoint step key: {key!r}")
+        if not isinstance(suffix, str) or not _CHECKPOINT_SUFFIX_RE.fullmatch(suffix):
+            raise InputInvalidError(f"invalid checkpoint artifact suffix: {suffix!r}")
+
+        signature = input_fingerprint()
+        if not isinstance(signature, str) or not _CHECKPOINT_HASH_RE.fullmatch(signature):
+            raise InputInvalidError("input_fingerprint() must return a 64-char lowercase hex SHA-256")
+
+        previous = self._manifest["steps"].get(key)
+        if previous and previous["fingerprint"] == signature and previous["artifact"].endswith(suffix):
+            artifact = self.directory / previous["artifact"]
+            if artifact.is_symlink():
+                raise ContractViolationError("checkpoint artifact must not be a symlink")
+            if (
+                artifact.is_file()
+                and artifact.stat().st_size > 0
+                and _sha256_file(artifact) == previous["sha256"]
+                and input_fingerprint() == signature
+            ):
+                return artifact, True
+
+        artifact = self.directory / (uuid.uuid4().hex + suffix)
+        with _atomic_artifact_stage(artifact) as temporary:
+            produce(temporary)
+            if input_fingerprint() != signature:
+                raise ContractViolationError("inputs changed during execution; checkpoint not committed")
+        record = {
+            "fingerprint": signature,
+            "artifact": artifact.name,
+            "sha256": _sha256_file(artifact),
+        }
+        self._manifest["steps"][key] = record
+        write_json(self.directory / "checkpoints.json", self._manifest)
+        return artifact, False
+
+
 __all__ = [
     "TASK_STATUSES",
     "WORKER_RESULT_STATUSES",
@@ -1644,4 +1935,7 @@ __all__ = [
     "snapshot_workspace_manifest",
     "diff_workspace_manifests",
     "RepeatCallGuard",
+    "ToolBudget",
+    "artifact_fingerprint",
+    "ArtifactCheckpoints",
 ]

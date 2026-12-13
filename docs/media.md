@@ -203,4 +203,11 @@ cues = merge_subtitle_cues(
 write_srt(cues, "out/captions.srt")
 ```
 
+## 分镜对齐、画幅转换、说话人硬切与音频偏移
+
+- `align_storyboard_timing(shots, line_timings, *, min_shot_duration=2.5, line_gap=0.25, total_audio_duration=None) -> list[dict]` — 根据台词时间戳（如 SRT）重建每个镜头的 `start_sec` / `end_sec` / `duration_sec`，无台词镜头自动衔接前后边界，不修改输入，无 I/O。
+- `build_reframe_filter(source_size, target_size, *, mode="blur", focus=(0.5, 0.5), blur_sigma=24) -> str` — 生成竖横画幅智能转换的 FFmpeg `-vf` 滤镜（`blur` 模糊背景填充或 `crop` 偶数像素焦点裁切），无 I/O。
+- `build_pan_crop_expr(segments, position_map) -> str` — 为多说话人硬切镜头生成 FFmpeg `crop` 的嵌套 `if(lt(t\,...))` 时间表达式，无 I/O。
+- `find_audio_offset(clip_samples, source_samples, sample_rate, *, window_offset_sec=0.0) -> dict` — 基于 FFT 互相关定位短音频片段在长源音频中的时间偏移（秒）；需可选依赖 `numpy`，无文件 I/O。
+
 [查看 media_kit 实现](../media_kit.py)

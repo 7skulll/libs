@@ -1182,3 +1182,240 @@ def validate_skill_archive(
         "files": files,
         "sha256": digest,
     }
+
+
+# --- 公开发布文案防泄露闸门（BLOCK 硬拦 / WARN 提醒）----------------------------
+
+PUBLIC_COPY_BLOCK_CATEGORIES: frozenset[str] = frozenset(
+    {"api_key", "env_value", "internal_host", "proxy_ip", "internal_path", "env_name"}
+)
+
+_SENSITIVE_ENV_KEY_RE = re.compile(
+    r"(?:API_KEY|AUTH_TOKEN|_TOKEN|SECRET|ACCESS_KEY|BASE_URL|PASSWORD|PRIVATE_KEY)", re.I
+)
+
+_PUBLIC_COPY_RULES: tuple[tuple[str, str, re.Pattern[str], str], ...] = (
+    ("api_key", "high", re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}\b"), "疑似 API Key（sk- 开头）"),
+    (
+        "api_key",
+        "high",
+        re.compile(
+            r"(?i)\b(?:api[_-]?key|auth[_-]?token|access[_-]?key|"
+            r"secret[_-]?key|app[_-]?secret)\b\s*[:=]\s*['\"]?[A-Za-z0-9/_\-\.]{8,}"
+        ),
+        "键值形式的密钥或令牌",
+    ),
+    ("api_key", "high", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9/_\-\.]{12,}"), "Bearer 认证令牌"),
+    (
+        "proxy_ip",
+        "med",
+        re.compile(
+            r"\b(?:(?:10(?:\.\d{1,3}){3})"
+            r"|(?:192\.168(?:\.\d{1,3}){2})"
+            r"|(?:172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}))"
+            r"(?::\d+)?\b"
+        ),
+        "私网或代理 IP 地址",
+    ),
+    ("proxy_ip", "med", re.compile(r":3128\b"), "常见代理端口 3128"),
+    (
+        "internal_host",
+        "med",
+        re.compile(r"\b(?:[a-z0-9\-]+\.)+(?:internal|corp|lan|local)\b(?::\d+)?", re.I),
+        "内网域名",
+    ),
+    (
+        "internal_host",
+        "med",
+        re.compile(r"\b(?:localhost|127\.0\.0\.1):\d{2,5}\b", re.I),
+        "本机服务监听地址",
+    ),
+    (
+        "internal_path",
+        "med",
+        re.compile(r"(?:/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|/root/\.|[A-Za-z]:\\Users\\)\S*"),
+        "本机绝对路径",
+    ),
+    (
+        "env_name",
+        "med",
+        re.compile(r"\b[A-Z][A-Z0-9_]{1,40}_(?:API_KEY|SECRET_KEY|ACCESS_KEY|AUTH_TOKEN|BASE_URL)\b"),
+        "敏感环境变量名",
+    ),
+    ("model_name", "low", re.compile(r"\bclaude-[a-z0-9][a-z0-9.\-]*\b", re.I), "Claude 模型 ID"),
+    ("ai_disclosure", "low", re.compile(r"由\s*AI\s*(?:生成|创作|撰写|制作|完成)"), "「由 AI 生成」自曝措辞"),
+    ("ai_disclosure", "low", re.compile(r"(?i)(?:append-)?system[\s\-]?prompt"), "系统提示词字样"),
+    (
+        "ai_disclosure",
+        "low",
+        re.compile(
+            r"(?:我(?:们)?是|作为|身为|本)(?:一[个只])?(?:大语言模型|大模型)"
+            r"|(?:大语言模型|大模型)(?:生成|创作|撰写|制作)"
+        ),
+        "自曝为大模型措辞",
+    ),
+)
+
+
+def _masked_context(text: str, start: int, end: int, ctx: int = 12) -> str:
+    lo = max(0, start - ctx)
+    hi = min(len(text), end + ctx)
+    before = text[lo:start].replace("\n", " ")
+    after = text[end:hi].replace("\n", " ")
+    masked = _mask_secret(text[start:end])
+    pre = "…" if lo > 0 else ""
+    suf = "…" if hi < len(text) else ""
+    return f"{pre}{before}[{masked}]{after}{suf}"
+
+
+def load_sensitive_env_literals(env_path: pathlib.Path | str, *, min_length: int = 6) -> list[str]:
+    """显式读取指定 ``.env`` 文件，提取敏感键对应的字面值列表供出站扫描使用。
+
+    副作用：只读指定文件；文件不存在返回空列表。``min_length`` 须为正整数。
+    """
+    if type(min_length) is not int or min_length < 1:
+        raise InputInvalidError("min_length must be a positive integer")
+    path = pathlib.Path(env_path)
+    if not path.is_file():
+        return []
+    literals: set[str] = set()
+    for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, val = line.partition("=")
+        key = key.strip()
+        val = val.strip().strip('"').strip("'")
+        if len(val) >= min_length and _SENSITIVE_ENV_KEY_RE.search(key):
+            literals.add(val)
+    return sorted(literals)
+
+
+def scan_public_copy(
+    text: str,
+    *,
+    env_literals: Sequence[str] = (),
+    extra_internal_domains: Sequence[str] = (),
+    extra_block_patterns: Sequence[tuple[str, str]] = (),
+) -> dict[str, Any]:
+    """扫描拟公开发布的文案，分级检出敏感泄露（BLOCK）与 AI 自曝提醒（WARN），纯计算无 I/O。
+
+    输入：待发布文本 ``text``；可选显式敏感字面量 ``env_literals``、额外内网域名 ``extra_internal_domains``
+    与自定义阻断正则 ``extra_block_patterns``（``(category, regex)``）。
+    输出：``{allowed, blocked, warnings, findings}``；每条发现仅返回脱敏片段，不回显完整敏感值。
+    """
+    if not isinstance(text, str):
+        raise InputInvalidError("text must be a string")
+    if not text:
+        return {"allowed": True, "blocked": [], "warnings": [], "findings": []}
+
+    raw_findings: list[dict[str, Any]] = []
+
+    for lit in env_literals:
+        if not isinstance(lit, str) or not lit:
+            continue
+        idx = text.find(lit)
+        while idx != -1:
+            end = idx + len(lit)
+            raw_findings.append(
+                {
+                    "tier": "block",
+                    "category": "env_value",
+                    "severity": "high",
+                    "hint": "命中敏感配置字面值",
+                    "snippet": _masked_context(text, idx, end),
+                    "span": (idx, end),
+                }
+            )
+            idx = text.find(lit, end)
+
+    for domain in extra_internal_domains:
+        if not isinstance(domain, str) or not domain.strip():
+            continue
+        pat = re.compile(re.escape(domain.strip()), re.I)
+        for m in pat.finditer(text):
+            s, e = m.span()
+            raw_findings.append(
+                {
+                    "tier": "block",
+                    "category": "internal_host",
+                    "severity": "med",
+                    "hint": "命中自定义内部域名",
+                    "snippet": _masked_context(text, s, e),
+                    "span": (s, e),
+                }
+            )
+
+    for category, pattern_str in extra_block_patterns:
+        try:
+            compiled = re.compile(pattern_str)
+        except re.error as exc:
+            raise InputInvalidError(f"invalid extra_block_patterns regex for {category!r}: {exc}") from exc
+        for m in compiled.finditer(text):
+            s, e = m.span()
+            if e > s:
+                raw_findings.append(
+                    {
+                        "tier": "block",
+                        "category": str(category),
+                        "severity": "high",
+                        "hint": f"命中自定义阻断规则 {category}",
+                        "snippet": _masked_context(text, s, e),
+                        "span": (s, e),
+                    }
+                )
+
+    for category, severity, pat, hint in _PUBLIC_COPY_RULES:
+        tier = "block" if category in PUBLIC_COPY_BLOCK_CATEGORIES else "warn"
+        for m in pat.finditer(text):
+            s, e = m.span()
+            if e == s:
+                continue
+            raw_findings.append(
+                {
+                    "tier": tier,
+                    "category": category,
+                    "severity": severity,
+                    "hint": hint,
+                    "snippet": _masked_context(text, s, e),
+                    "span": (s, e),
+                }
+            )
+
+    raw_findings.sort(key=lambda f: (f["span"][0], -(f["span"][1] - f["span"][0])))
+    deduped: list[dict[str, Any]] = []
+    for item in raw_findings:
+        if any(item["span"][0] >= d["span"][0] and item["span"][1] <= d["span"][1] for d in deduped):
+            continue
+        deduped.append(item)
+
+    blocked = [f for f in deduped if f["tier"] == "block"]
+    warnings = [f for f in deduped if f["tier"] == "warn"]
+    return {
+        "allowed": len(blocked) == 0,
+        "blocked": blocked,
+        "warnings": warnings,
+        "findings": deduped,
+    }
+
+
+def redact_public_copy(
+    text: str,
+    *,
+    env_literals: Sequence[str] = (),
+    extra_internal_domains: Sequence[str] = (),
+    replacement: str = "[REDACTED]",
+    only_blocked: bool = True,
+) -> tuple[str, list[dict[str, Any]]]:
+    """将公开发布文案中的命中片段替换为 ``replacement``，返回 ``(脱敏文本, 被替换发现列表)``。"""
+    report = scan_public_copy(
+        text,
+        env_literals=env_literals,
+        extra_internal_domains=extra_internal_domains,
+    )
+    targets = report["blocked"] if only_blocked else report["findings"]
+    out = text
+    for item in sorted(targets, key=lambda f: f["span"][0], reverse=True):
+        s, e = item["span"]
+        out = out[:s] + replacement + out[e:]
+    return out, targets
