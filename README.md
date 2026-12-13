@@ -134,7 +134,7 @@
 
 | 任务词 | 公开入口 | 适用场景 | 领域说明 |
 |---|---|---|---|
-| 帧插值、缓动曲线、弹簧物理动画、收敛帧数 | `libs.motion_kit.eval_easing`、`libs.motion_kit.interpolate`、`libs.motion_kit.spring`、`libs.motion_kit.measure_spring` | 按帧号确定性采样缓动与二阶阻尼弹簧曲线，驱动动效参数 | [确定性帧动画数学](docs/motion.md#确定性帧动画数学) |
+| 帧插值、缓动曲线、弹簧物理动画、数字滚动、颜色插值、3D 球面飞线 | `libs.motion_kit.eval_easing`、`libs.motion_kit.interpolate`、`libs.motion_kit.spring`、`libs.motion_kit.animate_number`、`libs.motion_kit.interpolate_color`、`libs.motion_kit.sample_sphere_arc` | 按帧号确定性采样缓动、弹簧、大数字滚动、颜色翻转与 3D 地球飞线坐标 | [确定性帧动画数学](docs/motion.md#确定性帧动画数学) |
 | 声明式时间线编译、转场重叠扣除、音效卡点规划 | `libs.motion_kit.compile_timeline`、`libs.motion_kit.plan_sfx_cues` | 串行编译片段与转场偏移，按切点/转场规划防重叠音效打点 | [声明式时间线编译与音效打点](docs/motion.md#声明式时间线编译与音效打点) |
 | 平台安全区、词级动态字幕、逐词高亮 ASS、硬烧录 | `libs.motion_kit.get_safe_zone`、`libs.motion_kit.paginate_word_captions`、`libs.motion_kit.generate_styled_ass`、`libs.motion_kit.burn_subtitles` | 校验抖音/B站等 UI 遮挡区，中英混排词级分页并生成逐词高亮 ASS 字幕 | [平台安全区与词级动效字幕](docs/motion.md#平台安全区与词级动效字幕) |
 | 静图运镜、Ken Burns、xfade 转场拼接、透明层叠合、电影调色 LUT | `libs.motion_kit.render_motion_image_clip`、`libs.motion_kit.concatenate_with_transitions`、`libs.motion_kit.overlay_visual_layer`、`libs.motion_kit.apply_color_grade` | 为静图施加平滑推拉平移，执行音画转场拼接、Alpha 叠合与统一调色 | [电影级视觉合成](docs/motion.md#电影级视觉合成) |

@@ -334,6 +334,92 @@ def measure_spring(
     return max_frames
 
 
+def animate_number(
+    frame: float,
+    start_frame: float,
+    end_frame: float,
+    from_val: float,
+    to_val: float,
+    *,
+    easing: str | tuple[float, float, float, float] | Callable[[float], float] = "ease_out_cubic",
+    decimals: int = 0,
+) -> float | int:
+    """按帧号确定性滚动插值数字（用于大数字卡片滚动跳变）。纯计算，无 I/O。"""
+    if end_frame <= start_frame:
+        raise InputInvalidError("end_frame must be > start_frame")
+    if decimals < 0:
+        raise InputInvalidError("decimals must be >= 0")
+    val = interpolate(frame, [start_frame, end_frame], [from_val, to_val], easing=easing)
+    return int(round(val)) if decimals == 0 else round(val, decimals)
+
+
+def interpolate_color(
+    frame: float,
+    input_range: Sequence[float],
+    hex_colors: Sequence[str],
+    *,
+    easing: str | tuple[float, float, float, float] | Callable[[float], float] = "linear",
+) -> str:
+    """在多个 ``#RRGGBB`` 颜色节点间按帧号确定性插值（如血红翻转金色）。纯计算，无 I/O。"""
+    if len(input_range) < 2 or len(input_range) != len(hex_colors):
+        raise InputInvalidError("input_range and hex_colors must have the same length >= 2")
+    rgbs: list[tuple[int, int, int]] = []
+    for c in hex_colors:
+        s = c.strip().lstrip("#")
+        if len(s) != 6:
+            raise InputInvalidError(f"invalid #RRGGBB color: {c!r}")
+        try:
+            rgbs.append((int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)))
+        except ValueError as exc:
+            raise InputInvalidError(f"invalid #RRGGBB color: {c!r}") from exc
+    r = int(round(interpolate(frame, input_range, [rgb[0] for rgb in rgbs], easing=easing)))
+    g = int(round(interpolate(frame, input_range, [rgb[1] for rgb in rgbs], easing=easing)))
+    b = int(round(interpolate(frame, input_range, [rgb[2] for rgb in rgbs], easing=easing)))
+    return f"#{max(0, min(255, r)):02X}{max(0, min(255, g)):02X}{max(0, min(255, b)):02X}"
+
+
+def latlon_to_xyz(lat_deg: float, lon_deg: float, radius: float = 1.0) -> tuple[float, float, float]:
+    """将地理经纬度（度）转换为 Three.js Y-up 右手球面三维坐标 ``(x, y, z)``。纯计算，无 I/O。"""
+    if radius <= 0 or not math.isfinite(radius):
+        raise InputInvalidError("radius must be > 0")
+    phi = math.radians(90.0 - lat_deg)
+    theta = math.radians(lon_deg + 180.0)
+    x = -radius * math.sin(phi) * math.cos(theta)
+    y = radius * math.cos(phi)
+    z = radius * math.sin(phi) * math.sin(theta)
+    return (round(x, 6), round(y, 6), round(z, 6))
+
+
+def sample_sphere_arc(
+    lat1: float,
+    lon1: float,
+    lat2: float,
+    lon2: float,
+    *,
+    radius: float = 1.0,
+    peak_height: float = 0.25,
+    steps: int = 32,
+) -> list[tuple[float, float, float]]:
+    """采样两点间的 3D 球面拱形飞线坐标点（用于 3D 地球资本/兵力飞线）。纯计算，无 I/O。"""
+    if steps < 2:
+        raise InputInvalidError("steps must be >= 2")
+    if peak_height < 0 or not math.isfinite(peak_height):
+        raise InputInvalidError("peak_height must be >= 0")
+    p1 = latlon_to_xyz(lat1, lon1, radius)
+    p2 = latlon_to_xyz(lat2, lon2, radius)
+    pts: list[tuple[float, float, float]] = []
+    for i in range(steps + 1):
+        t = i / steps
+        # Linear chord interpolation normalized onto sphere + parabolic altitude arch
+        vx = p1[0] * (1.0 - t) + p2[0] * t
+        vy = p1[1] * (1.0 - t) + p2[1] * t
+        vz = p1[2] * (1.0 - t) + p2[2] * t
+        norm = math.sqrt(vx * vx + vy * vy + vz * vz) or 1e-9
+        alt = radius + peak_height * 4.0 * t * (1.0 - t)
+        pts.append((round(vx / norm * alt, 6), round(vy / norm * alt, 6), round(vz / norm * alt, 6)))
+    return pts
+
+
 # ---------------------------------------------------------------------------
 # 2. 声明式时间线编译与音效卡点规划（纯标准库，无 I/O）
 # ---------------------------------------------------------------------------
@@ -1573,6 +1659,7 @@ def render_html_frames(
     duration_frames: int,
     props: dict[str, Any] | None = None,
     transparent: bool = False,
+    webgl: bool = False,
     crf: int = 18,
     timeout_seconds: float = 300.0,
     ffmpeg_bin: str = "ffmpeg",
@@ -1669,7 +1756,12 @@ def render_html_frames(
         assert proc.stdin is not None
         try:
             with sync_playwright() as pw:
-                browser = pw.chromium.launch()
+                launch_args = (
+                    ["--enable-webgl", "--ignore-gpu-blocklist", "--enable-unsafe-swiftshader"]
+                    if webgl
+                    else []
+                )
+                browser = pw.chromium.launch(args=launch_args)
                 try:
                     page = browser.new_page(viewport={"width": width, "height": height})
                     if page_url is not None:

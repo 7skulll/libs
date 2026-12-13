@@ -13,6 +13,7 @@ from libs.media_kit import probe_media, synthesize_pulse_wav
 from libs.motion_kit import (
     EASING_PRESETS,
     MEDIA_SAFE_ZONES,
+    animate_number,
     apply_color_grade,
     burn_subtitles,
     check_safe_zone_overlap,
@@ -22,6 +23,8 @@ from libs.motion_kit import (
     generate_styled_ass,
     get_safe_zone,
     interpolate,
+    interpolate_color,
+    latlon_to_xyz,
     measure_spring,
     overlay_visual_layer,
     paginate_word_captions,
@@ -29,6 +32,7 @@ from libs.motion_kit import (
     render_contact_sheet,
     render_html_frames,
     render_motion_image_clip,
+    sample_sphere_arc,
     spring,
     write_styled_ass,
 )
@@ -98,6 +102,25 @@ def test_spring_regimes_and_measure() -> None:
 
     settled = measure_spring(fps=30, damping=12, stiffness=150)
     assert 10 < settled < 120
+
+
+def test_data_viz_math_helpers() -> None:
+    assert animate_number(0, 0, 30, 0, 1000) == 0
+    assert animate_number(30, 0, 30, 0, 1000) == 1000
+    mid = animate_number(15, 0, 30, 0, 100, easing="linear", decimals=1)
+    assert math.isclose(mid, 50.0)
+
+    assert interpolate_color(0, [0, 10], ["#FF0000", "#0000FF"]) == "#FF0000"
+    assert interpolate_color(10, [0, 10], ["#FF0000", "#0000FF"]) == "#0000FF"
+    assert interpolate_color(5, [0, 10], ["#000000", "#FFFFFF"]) == "#808080"
+
+    x, y, z = latlon_to_xyz(0.0, 0.0, radius=10.0)
+    assert math.isclose(math.sqrt(x * x + y * y + z * z), 10.0, rel_tol=1e-5)
+
+    arc = sample_sphere_arc(52.5, 13.4, 48.7, 44.5, radius=10.0, peak_height=2.0, steps=16)
+    assert len(arc) == 17
+    mid_r = math.sqrt(arc[8][0] ** 2 + arc[8][1] ** 2 + arc[8][2] ** 2)
+    assert math.isclose(mid_r, 12.0, rel_tol=1e-4)
 
 
 # ---------------------------------------------------------------------------

@@ -10,6 +10,9 @@
 - `interpolate(frame, input_range, output_range, *, easing="linear", extrapolate_left="clamp", extrapolate_right="clamp") -> float` 分段帧插值（与 Remotion `interpolate` 语义对齐），边界支持 `clamp` / `extend` / `identity`。
 - `spring(frame, *, fps=30.0, damping=10.0, stiffness=100.0, mass=1.0, initial_velocity=0.0, overshoot_clamping=False, from_value=0.0, to_value=1.0) -> float` 二阶阻尼弹簧解析解（支持欠阻尼回弹、临界阻尼与过阻尼，无步长漂移）。
 - `measure_spring(*, fps=30.0, damping=10.0, stiffness=100.0, mass=1.0, threshold=0.005, max_frames=3000) -> int` 计算弹簧收敛至目标阈值内所需的帧数。
+- `animate_number(frame, start_frame, end_frame, from_val, to_val, *, easing="ease_out_cubic", decimals=0) -> float | int` 按帧号确定性滚动插值数字（用于大数字卡片跳变）。
+- `interpolate_color(frame, input_range, hex_colors, *, easing="linear") -> str` 在多个 `#RRGGBB` 颜色节点间按帧号确定性插值（如状态红金翻转）。
+- `latlon_to_xyz(lat_deg, lon_deg, radius=1.0) -> tuple[float, float, float]` 与 `sample_sphere_arc(lat1, lon1, lat2, lon2, *, radius=1.0, peak_height=0.25, steps=32) -> list[tuple[float, float, float]]` 将经纬度转为 Three.js 右手球面三维坐标并采样 3D 拱形飞线。
 
 ## 声明式时间线编译与音效打点
 
@@ -34,8 +37,8 @@
 
 ## 确定性 HTML/SVG 逐帧渲染
 
-- `render_html_frames(html_source, output_path, *, width, height, fps=30, duration_frames, props=None, transparent=False, crf=18, timeout_seconds=300.0, ffmpeg_bin="ffmpeg") -> pathlib.Path`
-  - 启动无头 Chromium 逐帧调用 `window.seekFrame(frame, fps, props)`（支持 `async`）并管道直喂 FFmpeg。
+- `render_html_frames(html_source, output_path, *, width, height, fps=30, duration_frames, props=None, transparent=False, webgl=False, crf=18, timeout_seconds=300.0, ffmpeg_bin="ffmpeg") -> pathlib.Path`
+  - 启动无头 Chromium 逐帧调用 `window.seekFrame(frame, fps, props)`（支持 `async`）并管道直喂 FFmpeg；设 `webgl=True` 时自动附加 `--enable-webgl`、`--ignore-gpu-blocklist`、`--enable-unsafe-swiftshader` 以支持 Three.js 等 3D 场景渲染。
   - `transparent=False` 输出标准 H.264 MP4（`yuv420p`）；`transparent=True` 输出带 Alpha 透明通道的 VP9 WebM（`yuva420p`），可直接传给 `overlay_visual_layer` 叠合到主视频。
   - 缺 `playwright` 抛 `SourceUnavailableError`，超时抛 `BudgetExceededError`。
 
