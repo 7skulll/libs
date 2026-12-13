@@ -144,6 +144,16 @@
 | 字数、中英混排、文案长度 | `libs.content_kit.count_text`、`libs.content_kit.check_text_length` | 统计指定口径并校验长度区间 | [文字计数与检查](docs/content.md#中英混排计数) |
 | AI 味检测、去 AI 味自检、公众号/富文本 HTML 合规检查 | `libs.content_kit.score_ai_style`、`libs.content_kit.lint_rich_html` | 对中文/Markdown 文案做启发式 AI 味评分，校验内联样式 HTML 与 `<span leaf>` 规范 | [AI 味启发式检测](docs/content.md#ai-味启发式检测) |
 
+### 3D 网格与资产质检
+
+| 任务词 | 公开入口 | 适用场景 | 领域说明 |
+| --- | --- | --- | --- |
+| STL、OBJ、GLB 解析与写出、Z-up 统一、顶点焊接 | `libs.mesh_kit.load_mesh`、`libs.mesh_kit.save_mesh` | 纯标准库读写 Binary/ASCII STL、多分组 OBJ 与 glTF 2.0 GLB | [多格式读写](docs/mesh.md#多格式读写) |
+| 3D 水密检查、非流形检测、体积、包围盒、悬垂占比 | `libs.mesh_kit.inspect_mesh`、`libs.mesh_kit.inspect_part` | 计算拓扑不变量、绕序一致性、有符号体积、重心与悬垂面比例 | [拓扑与流形体检](docs/mesh.md#拓扑与流形体检) |
+| 多部件装配接触、穿模检测、3D 打印 DFM 门禁 | `libs.mesh_kit.check_assembly_contacts`、`libs.mesh_kit.evaluate_mesh_gate` | 识别贴合/穿模/悬空，按成型尺寸、面数、落底与稳定性分层放行 | [装配接触与交付门禁](docs/mesh.md#装配接触与交付门禁) |
+| 3D 模型落底居中、负体积翻面、版本几何差分 | `libs.mesh_kit.normalize_mesh`、`libs.mesh_kit.diff_meshes` | 缩放、XY 居中、`align_z0` 落底修复，并生成迭代前后紧凑 Diff | [几何归一与版本差分](docs/mesh.md#几何归一与版本差分) |
+| 零 GPU 四视图预览、三视图 SVG 工程蓝图 | `libs.mesh_kit.render_mesh_preview`、`libs.mesh_kit.render_mesh_blueprint_svg` | 无头环境生成带标注的 SVG 工程蓝图与 Pillow 四视图着色 PNG | [零 GPU 蓝图与四视图预览](docs/mesh.md#零-gpu-蓝图与四视图预览) |
+
 ## 引入与运行
 
 使用 Python 3.10 或更新版本。独立项目可以在自己的虚拟环境中安装库。先检出项目选定的库版本或 Git 提交，再把路径替换为该检出的实际位置。
@@ -189,6 +199,7 @@ git -C libs checkout --detach '<commit-sha>'
 - `libs.verify_kit` [测试验证与回归领域说明](docs/verify.md)
 - `libs.eval_kit` [AI 评测与配对统计领域说明](docs/eval.md)
 - `libs.rag_kit` [RAG 检索与上下文装配领域说明](docs/rag.md)
+- `libs.mesh_kit` [3D 网格与资产质检领域说明](docs/mesh.md)
 - `libs.media_kit` [音视频制作领域说明](docs/media.md)
 - `libs.image_kit` [图像制作领域说明](docs/image.md)
 - `libs.document_kit` [文档制作领域说明](docs/document.md)
