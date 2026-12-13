@@ -80,6 +80,13 @@
 | Git Worktree 隔离、并行分支、合并冲突预检 | `libs.orchestration_kit.create_task_worktree`、`libs.orchestration_kit.check_merge_cleanliness`、`libs.orchestration_kit.detect_branch_overlaps` | 为并行编码 Agent 分配独立 worktree，只读预检多分支重叠与合并冲突 | [Git Worktree 隔离](docs/orchestration.md#git-worktree-隔离) |
 | 文件所有权隔离、越界检查、停滞与死循环检测 | `libs.orchestration_kit.validate_scope_isolation`、`libs.orchestration_kit.verify_worktree_scope`、`libs.orchestration_kit.detect_orchestration_stall` | 派单前防文件范围重叠、交付后验越界，检测死锁与重复失败循环 | [文件所有权与停滞检测](docs/orchestration.md#文件所有权与停滞检测) |
 
+### 测试验证与 AI 评测
+
+| 任务词 | 公开入口 | 适用场景 | 领域说明 |
+|---|---|---|---|
+| JUnit XML、pytest/Surefire 报告、测试回归差分、漏跑检测 | `libs.verify_kit.parse_junit_cases`、`libs.verify_kit.diff_test_runs` | 归一多框架测试报告，按精确用例键识别新增失败、恢复与未运行用例 | [测试报告解析与回归差分](docs/verify.md#junit-报告解析与回归差分) |
+| A/B 评测配对、样本覆盖审计、配对 Bootstrap 置信区间 | `libs.eval_kit.align_eval_cases`、`libs.eval_kit.paired_delta_interval` | 严格按用例 ID 与评测协议对齐 A/B 结果，计算固定种子配对差分与置信区间 | [配对对齐与置信区间](docs/eval.md#配对对齐与置信区间) |
+
 ### 音视频制作
 
 | 任务词 | 公开入口 | 适用场景 | 领域说明 |
@@ -149,6 +156,8 @@ git -C libs checkout --detach '<commit-sha>'
 - `libs.audit_kit` [代码审计领域说明](docs/audit.md)
 - `libs.guard_kit` [Agent 运行安全领域说明](docs/guard.md)
 - `libs.orchestration_kit` [多 Agent 与长程编排领域说明](docs/orchestration.md)
+- `libs.verify_kit` [测试验证与回归领域说明](docs/verify.md)
+- `libs.eval_kit` [AI 评测与配对统计领域说明](docs/eval.md)
 - `libs.media_kit` [音视频制作领域说明](docs/media.md)
 - `libs.image_kit` [图像制作领域说明](docs/image.md)
 - `libs.document_kit` [文档制作领域说明](docs/document.md)
