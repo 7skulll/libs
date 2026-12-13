@@ -52,6 +52,15 @@
 | 维度 Lift、复盘归因、画像增量 | `libs.review_kit.dimension_lift_table`、`libs.review_kit.extract_profile_deltas` | 对比各维度表现并提取画像信号 | [维度对比与画像](docs/review.md#维度对比与画像) |
 | 观察窗口快照、D1/D7 成熟度对齐、累计回撤检测 | `libs.review_kit.select_cohort_snapshot`、`libs.review_kit.compute_cumulative_deltas` | 在目标容差窗口内择优匹配快照，计算累计增量并检测指标回撤 | [快照窗口与回撤检测](docs/review.md#快照窗口与回撤检测) |
 
+### 账号画像
+
+| 任务词 | 公开入口 | 适用场景 | 领域说明 |
+|---|---|---|---|
+| 画像名校验、安全路径、防路径穿越 | `libs.profile_kit.valid_profile_name`、`libs.profile_kit.resolve_profile_file` | 校验单级画像目录名与 Markdown 维度文件名 | [六维结构与安全路径](docs/profile.md#六维结构与安全路径) |
+| 初始化画像、完整度统计、按层加载、双画像对比 | `libs.profile_kit.init_profile`、`libs.profile_kit.list_profiles`、`libs.profile_kit.render_profile_text`、`libs.profile_kit.diff_profiles` | 管理六维画像目录、按工作流层级裁剪注入并对比差异 | [生命周期与按层加载](docs/profile.md#生命周期与按层加载) |
+| 画像记忆追加、去重、复盘增量回写 | `libs.profile_kit.append_profile_memory`、`libs.profile_kit.apply_profile_deltas` | 幂等追加经验记忆，或将 `review_kit` 画像增量回写到对应维度 | [记忆沉淀与复盘回写](docs/profile.md#记忆沉淀与复盘回写) |
+| 人设一致性评分、严重偏离封顶、非阻断提醒 | `libs.profile_kit.evaluate_persona_consistency` | 按七维权重与封顶规则计算人设一致性与发布提醒 | [人设一致性评分与提醒](docs/profile.md#人设一致性评分与提醒) |
+
 ### 代码审计
 
 | 任务词 | 公开入口 | 适用场景 | 领域说明 |
@@ -153,6 +162,7 @@ git -C libs checkout --detach '<commit-sha>'
 - `libs.news_brief` [资讯简报领域说明](docs/news_brief.md)
 - `libs.draft_kit` [内容策划领域说明](docs/draft.md)
 - `libs.review_kit` [内容复盘领域说明](docs/review.md)
+- `libs.profile_kit` [账号画像领域说明](docs/profile.md)
 - `libs.audit_kit` [代码审计领域说明](docs/audit.md)
 - `libs.guard_kit` [Agent 运行安全领域说明](docs/guard.md)
 - `libs.orchestration_kit` [多 Agent 与长程编排领域说明](docs/orchestration.md)
