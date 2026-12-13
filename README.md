@@ -130,6 +130,17 @@
 | 视频拼接、静图转视频、音视频封装 | `libs.media_kit.concatenate_videos`、`libs.media_kit.render_image_clip`、`libs.media_kit.mux_video_audio` | 统一规格后拼接多段视频、将静图转为视频片段、封装独立音轨 | [视频装配](docs/media.md#视频装配) |
 | 分镜字幕对齐、竖横画幅模糊/焦点转换、说话人硬切 Pan、音频互相关偏移 | `libs.media_kit.align_storyboard_timing`、`libs.media_kit.build_reframe_filter`、`libs.media_kit.build_pan_crop_expr`、`libs.media_kit.find_audio_offset` | 按台词时间戳对齐镜头时长，构建模糊填充/焦点裁切与硬切滤镜，FFT 定位音频偏移 | [分镜对齐、画幅转换、说话人硬切与音频偏移](docs/media.md#分镜对齐画幅转换说话人硬切与音频偏移) |
 
+### 动效与程序化视频
+
+| 任务词 | 公开入口 | 适用场景 | 领域说明 |
+|---|---|---|---|
+| 帧插值、缓动曲线、弹簧物理动画、收敛帧数 | `libs.motion_kit.eval_easing`、`libs.motion_kit.interpolate`、`libs.motion_kit.spring`、`libs.motion_kit.measure_spring` | 按帧号确定性采样缓动与二阶阻尼弹簧曲线，驱动动效参数 | [确定性帧动画数学](docs/motion.md#确定性帧动画数学) |
+| 声明式时间线编译、转场重叠扣除、音效卡点规划 | `libs.motion_kit.compile_timeline`、`libs.motion_kit.plan_sfx_cues` | 串行编译片段与转场偏移，按切点/转场规划防重叠音效打点 | [声明式时间线编译与音效打点](docs/motion.md#声明式时间线编译与音效打点) |
+| 平台安全区、词级动态字幕、逐词高亮 ASS、硬烧录 | `libs.motion_kit.get_safe_zone`、`libs.motion_kit.paginate_word_captions`、`libs.motion_kit.generate_styled_ass`、`libs.motion_kit.burn_subtitles` | 校验抖音/B站等 UI 遮挡区，中英混排词级分页并生成逐词高亮 ASS 字幕 | [平台安全区与词级动效字幕](docs/motion.md#平台安全区与词级动效字幕) |
+| 静图运镜、Ken Burns、xfade 转场拼接、透明层叠合、电影调色 LUT | `libs.motion_kit.render_motion_image_clip`、`libs.motion_kit.concatenate_with_transitions`、`libs.motion_kit.overlay_visual_layer`、`libs.motion_kit.apply_color_grade` | 为静图施加平滑推拉平移，执行音画转场拼接、Alpha 叠合与统一调色 | [电影级视觉合成](docs/motion.md#电影级视觉合成) |
+| HTML 动画转视频、SVG 逐帧渲染、透明动效层 | `libs.motion_kit.render_html_frames` | 用无头浏览器确定性步进 `window.seekFrame` 渲染 MP4 或带透明通道 WebM | [确定性 HTML/SVG 逐帧渲染](docs/motion.md#确定性-htmlsvg-逐帧渲染) |
+| 视频审片网格图、Contact Sheet、VLM 抽帧质检 | `libs.motion_kit.render_contact_sheet` | 按时间点抽帧并拼成带时间码标注的网格图供 VLM Agent 全局审片 | [Agent 视觉审片网格图](docs/motion.md#agent-视觉审片网格图) |
+
 ### 图像、文档与文字制作
 
 | 任务词 | 公开入口 | 适用场景 | 领域说明 |
@@ -201,6 +212,7 @@ git -C libs checkout --detach '<commit-sha>'
 - `libs.rag_kit` [RAG 检索与上下文装配领域说明](docs/rag.md)
 - `libs.mesh_kit` [3D 网格与资产质检领域说明](docs/mesh.md)
 - `libs.media_kit` [音视频制作领域说明](docs/media.md)
+- `libs.motion_kit` [动效与程序化视频领域说明](docs/motion.md)
 - `libs.image_kit` [图像制作领域说明](docs/image.md)
 - `libs.document_kit` [文档制作领域说明](docs/document.md)
 - `libs.content_kit` [内容制作领域说明](docs/content.md)
