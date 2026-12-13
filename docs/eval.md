@@ -13,6 +13,14 @@
 
 - `align_eval_cases(baseline, candidate, *, expected_keys=None, key_field="case_id", score_field="score", protocol_fields=("dataset_version", "protocol")) -> dict` — 严格配对 A/B 评测样本并输出覆盖与异常诊断
 - `paired_delta_interval(pairs, *, seed=0, resamples=2000, confidence=0.95, min_pairs=5) -> dict` — 固定随机种子的配对 bootstrap 均值差分、置信区间、胜负统计与保守结论
+- `wilson_interval(successes, total, *, z=1.96) -> tuple[float, float] | None` — 单个二元通过率的 Wilson 得分区间
+- `newcombe_diff_interval(baseline_successes, baseline_total, candidate_successes, candidate_total, *, z=1.96) -> dict` — 两独立臂二元通过率差的 Newcombe 混合得分区间
+- `compare_binary_arms(baseline_verdicts, candidate_verdicts, *, planned=None, improve_threshold=0.0, regress_threshold=0.0, z=1.96) -> dict` — 显式分离 `missing`、`infra_error`、`inconclusive` 的两臂重复试验统计与方向判定
+- `canonical_sha256(value) -> str` / `freeze_protocol(protocol) -> dict` / `verify_protocol(document) -> bool` — 评测预登记协议防篡改哈希冻结与校验（篡改抛 `ContractViolationError`）
+- `fingerprint_request(request, *, ignore_fields=...) -> dict[str, str]` / `ReplayCassette` — 剔除非语义字段的严格漂移检测录制/回放盒（漂移或耗尽抛 `ContractViolationError`）
+- `compute_ir_metrics(ranked_ids, relevant_ids, *, k) -> dict | None` — 二元检索排序指标（Precision@K / Recall@K / Hit@K / MRR / NDCG@K）
+- `compute_judgment_coverage(ranked_ids, positive_ids, *, negative_ids=(), judgment_scope="full", k) -> dict` — 局部/全量标注覆盖率与已标注精确率
+- `summarize_rag_eval(records, *, k) -> dict` — 汇总 RAG 评测的 IR 均值、拒答正确率（`refusal_correct`）与误拒率（`false_refusals`）
 
 ## 组合示例
 

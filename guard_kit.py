@@ -7,14 +7,21 @@
 """
 from __future__ import annotations
 
+import base64
+from collections.abc import Collection, Sequence
 import fnmatch
+import hashlib
+from io import BytesIO
 import ipaddress
+import json
 import pathlib
 import re
+import stat
 import urllib.parse
 from typing import Any
+from zipfile import BadZipFile, ZipFile
 
-from libs.core.errors import InputInvalidError
+from libs.core.errors import ContractViolationError, InputInvalidError
 from libs.core.text import clean_text, format_utc, parse_as_of
 
 TRUST_LEVELS: tuple[str, ...] = ("untrusted", "semi_trusted", "trusted")
@@ -756,3 +763,422 @@ def build_audit_event(
     if metadata:
         event["metadata"] = dict(metadata)
     return event
+
+
+# ---------------------------------------------------------------------------
+# Outbound Virtual Path Projection & Leak Guard
+# ---------------------------------------------------------------------------
+
+DEFAULT_VIRTUAL_ROOT = "/workspace"
+_PATH_END_RE = r"(?=$|/|[\s\"'`:;,)}\]!?<>|&=]|\\|\.(?=\s|$))"
+
+
+def _bounded_excerpt(text: str, needle: str, span: int = 24) -> str:
+    idx = text.index(needle)
+    return repr(text[idx:idx + len(needle) + span])
+
+
+def project_workspace_paths(
+    text: str,
+    workspace_root: pathlib.Path | str,
+    *,
+    virtual_root: str = DEFAULT_VIRTUAL_ROOT,
+) -> str:
+    """将文本中的宿主工作区真实路径投影为虚拟路径（默认 ``/workspace``），兼容 JSON 转义反斜杠。"""
+    if not isinstance(text, str):
+        raise InputInvalidError("text must be a string")
+    root = str(pathlib.Path(workspace_root).expanduser().resolve(strict=False))
+    return re.sub(re.escape(root) + _PATH_END_RE, virtual_root, text)
+
+
+def restore_workspace_paths(
+    text: str,
+    workspace_root: pathlib.Path | str,
+    *,
+    virtual_root: str = DEFAULT_VIRTUAL_ROOT,
+) -> str:
+    """将模型传入的虚拟工作区路径还原为宿主真实路径。"""
+    if not isinstance(text, str):
+        raise InputInvalidError("text must be a string")
+    root = str(pathlib.Path(workspace_root).expanduser().resolve(strict=False))
+    return re.sub(
+        r"(?<![\w/])" + re.escape(virtual_root) + _PATH_END_RE,
+        lambda _: root,
+        text,
+    )
+
+
+def guard_outbound_payload(
+    payload: Any,
+    *,
+    workspace_root: pathlib.Path | str | None = None,
+    protected_paths: Sequence[pathlib.Path | str] = (),
+    virtual_root: str = DEFAULT_VIRTUAL_ROOT,
+) -> Any:
+    """递归投影发往模型的载荷并阻断真实工作区路径或受保护源码路径泄露。
+
+    副作用：调用 ``Path.resolve(strict=False)``（只读），不修改原载荷。
+    失败：投影后仍残留真实工作区路径或任一 ``protected_paths`` 时抛 ``ContractViolationError``。
+    """
+    ws_str = (
+        str(pathlib.Path(workspace_root).expanduser().resolve(strict=False))
+        if workspace_root is not None
+        else None
+    )
+    protected_strs = [
+        str(pathlib.Path(p).expanduser().resolve(strict=False)) for p in protected_paths
+    ]
+
+    def _walk(value: Any) -> Any:
+        if isinstance(value, str):
+            projected = (
+                re.sub(re.escape(ws_str) + _PATH_END_RE, virtual_root, value)
+                if ws_str is not None
+                else value
+            )
+            if ws_str is not None and ws_str in projected:
+                raise ContractViolationError(
+                    "Outbound payload contains unmapped workspace path: "
+                    + _bounded_excerpt(projected, ws_str)
+                )
+            for p_str in protected_strs:
+                if p_str and p_str in projected:
+                    raise ContractViolationError(
+                        "Outbound payload contains protected path: "
+                        + _bounded_excerpt(projected, p_str)
+                    )
+            return projected
+        if isinstance(value, list):
+            return [_walk(item) for item in value]
+        if isinstance(value, dict):
+            return {k: _walk(v) for k, v in value.items()}
+        return value
+
+    return _walk(payload)
+
+
+# ---------------------------------------------------------------------------
+# Write Irreversibility Grading
+# ---------------------------------------------------------------------------
+
+DEFAULT_FILE_WRITE_TOOLS: frozenset[str] = frozenset(
+    {"write_file", "edit_file", "apply_patch", "create_directory"}
+)
+SENSITIVE_CONFIG_DIRS: frozenset[str] = frozenset(
+    {".git", ".github", ".husky", ".devcontainer", ".vscode", ".idea"}
+)
+SENSITIVE_CONFIG_NAMES: frozenset[str] = frozenset(
+    {".npmrc", ".pypirc", ".netrc", ".gitconfig", ".bashrc", ".zshrc", ".profile", ".bash_profile", ".config"}
+)
+
+
+def is_sensitive_config_path(relative: str) -> bool:
+    """判断相对路径是否落在执行钩子、CI 或环境配置等高敏感位置（即使新建也需审批）。"""
+    if not isinstance(relative, str):
+        raise InputInvalidError("relative must be a string")
+    parts = [part for part in relative.replace("\\", "/").split("/") if part not in ("", ".")]
+    if not parts:
+        return False
+    if parts[0] in SENSITIVE_CONFIG_DIRS:
+        return True
+    name = parts[-1]
+    return name in SENSITIVE_CONFIG_NAMES or name == ".env" or name.startswith(".env.")
+
+
+def _relative_escapes(relative: str) -> bool:
+    if relative.startswith(("/", "~")) or ":" in relative.split("/")[0]:
+        return True
+    return any(part == ".." for part in relative.replace("\\", "/").split("/"))
+
+
+def _safe_join_no_symlink(workspace: pathlib.Path, relative: str) -> pathlib.Path | None:
+    if _relative_escapes(relative):
+        return None
+    current = workspace
+    parts = [part for part in relative.replace("\\", "/").split("/") if part not in ("", ".")]
+    for part in parts:
+        current = current / part
+        if current.is_symlink():
+            return None
+    return current
+
+
+def grade_write_intent(
+    tool_name: str,
+    arguments: dict[str, Any],
+    workspace_root: pathlib.Path | str,
+    *,
+    write_tools: Collection[str] = DEFAULT_FILE_WRITE_TOOLS,
+) -> dict[str, Any]:
+    """按不可逆性对文件写入工具分级：新建普通文件放行，覆盖/越界/敏感钩子路径需人工审批。
+
+    输出：``{requires_approval, reason, paths, subject}``。
+    副作用：只读检查目标路径是否存在及是否为符号链接，不修改磁盘。
+    """
+    if not isinstance(arguments, dict):
+        raise InputInvalidError("arguments must be a dict")
+    if tool_name not in write_tools or tool_name == "create_directory":
+        return {"requires_approval": False, "reason": "", "paths": [], "subject": ""}
+
+    workspace = pathlib.Path(workspace_root).expanduser()
+    if tool_name == "apply_patch":
+        patch_text = str(arguments.get("patch", ""))
+        paths: list[str] = []
+        for line in patch_text.splitlines():
+            if line.startswith("+++ "):
+                raw = line[4:].split("\t", 1)[0].strip()
+                if raw != "/dev/null":
+                    if raw.startswith(("a/", "b/")):
+                        raw = raw[2:]
+                    if raw and raw not in paths:
+                        paths.append(raw)
+        if not paths:
+            return {"requires_approval": False, "reason": "", "paths": [], "subject": ""}
+        existing = [
+            p for p in paths
+            if (joined := _safe_join_no_symlink(workspace, p)) is not None and joined.exists()
+        ]
+        reason = "overwrite" if existing else "patch"
+        listed = ", ".join(paths[:3]) + (" …" if len(paths) > 3 else "")
+        return {
+            "requires_approval": True,
+            "reason": reason,
+            "paths": paths,
+            "subject": f"{'replace' if existing else 'apply to'} {len(paths)} file(s): {listed}",
+        }
+
+    relative = arguments.get("path") or arguments.get("filename") or ""
+    if not isinstance(relative, str) or not relative.strip():
+        return {"requires_approval": False, "reason": "", "paths": [], "subject": ""}
+    relative = relative.strip()
+    if _relative_escapes(relative):
+        return {
+            "requires_approval": True,
+            "reason": "outside",
+            "paths": [relative],
+            "subject": f"{relative} escapes workspace",
+        }
+    target = _safe_join_no_symlink(workspace, relative)
+    if target is None:
+        return {
+            "requires_approval": True,
+            "reason": "outside",
+            "paths": [relative],
+            "subject": f"{relative} passes through a symbolic link",
+        }
+    if target.exists():
+        kind = "directory" if target.is_dir() else f"{target.stat().st_size} B file"
+        return {
+            "requires_approval": True,
+            "reason": "overwrite",
+            "paths": [relative],
+            "subject": f"overwrite {relative} (existing {kind})",
+        }
+    if is_sensitive_config_path(relative):
+        return {
+            "requires_approval": True,
+            "reason": "sensitive",
+            "paths": [relative],
+            "subject": f"create sensitive path {relative}",
+        }
+    return {"requires_approval": False, "reason": "", "paths": [relative], "subject": ""}
+
+
+# ---------------------------------------------------------------------------
+# Eight-Class Tool Failure Taxonomy
+# ---------------------------------------------------------------------------
+
+TOOL_FAILURE_CLASSES: dict[str, dict[str, Any]] = {
+    "denied": {
+        "code": "denied",
+        "retryable": False,
+        "advice": "This request was explicitly denied; do not repeat the same intent.",
+    },
+    "unwatched": {
+        "code": "unwatched",
+        "retryable": False,
+        "advice": "No approver was watching; ask the user before retrying.",
+    },
+    "expired": {
+        "code": "expired",
+        "retryable": True,
+        "advice": "Approval timed out; a fresh attempt may open a new request.",
+    },
+    "cancelled": {
+        "code": "cancelled",
+        "retryable": False,
+        "advice": "The run was cancelled before execution.",
+    },
+    "unavailable": {
+        "code": "unavailable",
+        "retryable": False,
+        "advice": "No approver is configured in this environment.",
+    },
+    "stale": {
+        "code": "stale",
+        "retryable": False,
+        "advice": "Approval ticket no longer matches this invocation.",
+    },
+    "execution_failed": {
+        "code": "execution_failed",
+        "retryable": True,
+        "advice": "The tool ran and reported an error; inspect the output and adjust input.",
+    },
+    "outcome_unknown": {
+        "code": "outcome_unknown",
+        "retryable": False,
+        "advice": (
+            "The call started and its outcome could not be confirmed. The side effect may "
+            "already have happened; inspect state before deciding and never blind-retry."
+        ),
+    },
+}
+
+
+def classify_tool_failure(
+    code: str,
+    *,
+    attempt: int | None = None,
+    details: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """将工具调用失败归一为标准八类分类并标明 ``retryable``（``outcome_unknown`` 永不自动重试）。"""
+    if code not in TOOL_FAILURE_CLASSES:
+        raise InputInvalidError(
+            f"Unknown failure code {code!r}; expected one of {sorted(TOOL_FAILURE_CLASSES)}"
+        )
+    spec = TOOL_FAILURE_CLASSES[code]
+    merged = dict(details) if isinstance(details, dict) else {}
+    merged["failure_class"] = spec["code"]
+    merged["retryable"] = spec["retryable"]
+    merged["advice"] = spec["advice"]
+    if attempt is not None:
+        if type(attempt) is not int or attempt < 1:
+            raise InputInvalidError("attempt must be a positive integer")
+        merged["attempt"] = attempt
+    return merged
+
+
+# ---------------------------------------------------------------------------
+# Bounded In-Memory Skill Package (SKILL.md / ZIP) Validation
+# ---------------------------------------------------------------------------
+
+_SKILL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+
+
+def _parse_frontmatter_dict(raw_yaml: str) -> dict[str, Any]:
+    try:
+        import yaml  # type: ignore[import-untyped]
+        parsed = yaml.safe_load(raw_yaml)
+        if isinstance(parsed, dict):
+            return parsed
+        raise InputInvalidError("SKILL.md frontmatter must be a YAML mapping")
+    except ImportError:
+        pass
+    # Minimal standard-library fallback for key: value frontmatter
+    result: dict[str, Any] = {}
+    for line in raw_yaml.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if ":" not in stripped:
+            continue
+        key, val = stripped.split(":", 1)
+        cleaned = val.strip()
+        if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ("'", '"'):
+            cleaned = cleaned[1:-1]
+        result[key.strip()] = cleaned
+    return result
+
+
+def validate_skill_archive(
+    filename: str,
+    data: bytes,
+    *,
+    max_bytes: int = 2 * 1024 * 1024,
+    max_entries: int = 100,
+    max_skill_md_bytes: int = 64 * 1024,
+) -> dict[str, Any]:
+    """纯内存校验 ``SKILL.md`` 或技能 ZIP 包（不落盘解压），防 zip-bomb、zip-slip 与符号链接。
+
+    输出：``{name, description, content, files, sha256}``（``files`` 为相对路径到 base64 内容映射）。
+    失败：越界、超限、重复路径、缺少唯一 ``SKILL.md`` 或头部字段非法时抛 ``InputInvalidError``。
+    """
+    if not isinstance(filename, str) or not filename.strip():
+        raise InputInvalidError("filename must be a non-empty string")
+    if not isinstance(data, (bytes, bytearray)) or not (1 <= len(data) <= max_bytes):
+        raise InputInvalidError(f"Skill payload must be between 1 and {max_bytes} bytes")
+
+    raw_bytes = bytes(data)
+    files: dict[str, str] = {}
+    lower = filename.strip().lower()
+    if lower.endswith(".zip"):
+        try:
+            with ZipFile(BytesIO(raw_bytes)) as archive:
+                entries = archive.infolist()
+                if len(entries) > max_entries or sum(i.file_size for i in entries) > max_bytes:
+                    raise InputInvalidError(
+                        f"ZIP exceeds limits (max {max_entries} entries, {max_bytes} uncompressed bytes)"
+                    )
+                for info in entries:
+                    p = pathlib.PurePosixPath(info.filename)
+                    if (
+                        p.is_absolute()
+                        or ".." in p.parts
+                        or "\\" in info.filename
+                        or ":" in info.filename
+                        or stat.S_ISLNK(info.external_attr >> 16)
+                    ):
+                        raise InputInvalidError(f"ZIP contains unsafe path or symlink: {info.filename!r}")
+                    if info.is_dir():
+                        continue
+                    rel = str(p)
+                    if rel in files:
+                        raise InputInvalidError(f"ZIP contains duplicate path: {rel!r}")
+                    files[rel] = base64.b64encode(archive.read(info)).decode("ascii")
+        except InputInvalidError:
+            raise
+        except (BadZipFile, RuntimeError, NotImplementedError) as exc:
+            raise InputInvalidError(f"ZIP cannot be read or is encrypted: {exc}") from exc
+
+        roots = [name for name in files if pathlib.PurePosixPath(name).name == "SKILL.md"]
+        if len(roots) != 1:
+            raise InputInvalidError("ZIP must contain exactly one SKILL.md")
+        root_dir = pathlib.PurePosixPath(roots[0]).parent
+        if any(not pathlib.PurePosixPath(name).is_relative_to(root_dir) for name in files):
+            raise InputInvalidError("All auxiliary files must reside inside the SKILL.md directory")
+        files = {
+            str(pathlib.PurePosixPath(name).relative_to(root_dir)): val
+            for name, val in files.items()
+        }
+    elif lower.endswith(".md"):
+        files["SKILL.md"] = base64.b64encode(raw_bytes).decode("ascii")
+    else:
+        raise InputInvalidError("Skill file must end with .md or .zip")
+
+    skill_raw = base64.b64decode(files["SKILL.md"])
+    if len(skill_raw) > max_skill_md_bytes:
+        raise InputInvalidError(f"SKILL.md exceeds {max_skill_md_bytes} bytes")
+    try:
+        content = skill_raw.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise InputInvalidError("SKILL.md must be valid UTF-8") from exc
+
+    parts = re.split(r"^---\s*$", content, maxsplit=2, flags=re.M)
+    if len(parts) != 3 or parts[0].strip() or not parts[2].strip():
+        raise InputInvalidError("SKILL.md requires YAML frontmatter and non-empty body")
+    metadata = _parse_frontmatter_dict(parts[1])
+    name = metadata.get("name")
+    description = metadata.get("description")
+    if not isinstance(name, str) or not _SKILL_NAME_RE.fullmatch(name):
+        raise InputInvalidError("SKILL.md name must match ^[a-z0-9][a-z0-9-]{0,63}$")
+    if not isinstance(description, str) or not (1 <= len(description.strip()) <= 1000):
+        raise InputInvalidError("SKILL.md description must be 1-1000 characters")
+
+    digest = hashlib.sha256(json.dumps(files, sort_keys=True).encode("utf-8")).hexdigest()
+    return {
+        "name": name,
+        "description": description.strip(),
+        "content": content,
+        "files": files,
+        "sha256": digest,
+    }

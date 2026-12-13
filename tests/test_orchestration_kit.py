@@ -368,5 +368,75 @@ class WorktreeLifecycleTests(unittest.TestCase):
             self.assertIsNotNone(clean_check["tree_oid"])
 
 
+class TestOrchestrationExtensions(unittest.TestCase):
+    def test_workspace_manifest_incremental_and_diff(self):
+        import tempfile
+        from pathlib import Path
+        from libs.orchestration_kit import (
+            ManifestCache,
+            diff_workspace_manifests,
+            snapshot_workspace_manifest,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a.txt").write_text("v1", encoding="utf-8")
+            (root / "b.txt").write_text("keep", encoding="utf-8")
+            (root / "link.txt").symlink_to(root / "a.txt")
+
+            cache = ManifestCache()
+            before = snapshot_workspace_manifest(root, cache=cache)
+            self.assertTrue(before["complete"])
+            self.assertEqual(before["skipped_symlinks"], 1)
+            self.assertEqual(len(cache), 2)
+
+            (root / "a.txt").write_text("v2-updated", encoding="utf-8")
+            (root / "c.txt").write_text("added", encoding="utf-8")
+            (root / "b.txt").unlink()
+
+            after = snapshot_workspace_manifest(root, cache=cache)
+            diff = diff_workspace_manifests(before, after)
+            self.assertTrue(diff["complete"])
+            self.assertEqual([x["path"] for x in diff["added"]], ["c.txt"])
+            self.assertEqual([x["path"] for x in diff["modified"]], ["a.txt"])
+            self.assertEqual([x["path"] for x in diff["deleted"]], ["b.txt"])
+
+            # Bounded scan marks complete=False
+            partial = snapshot_workspace_manifest(root, max_files=1)
+            self.assertFalse(partial["complete"])
+            self.assertEqual(partial["issues"][0]["reason"], "scan_limit")
+
+    def test_repeat_call_guard_resets_after_mutation(self):
+        from libs.orchestration_kit import RepeatCallGuard
+
+        guard = RepeatCallGuard(limit=3, stop_after=2)
+        rid = "run-1"
+        args = {"cmd": "pytest"}
+
+        d1 = guard.check(rid, "run_tests", args)
+        self.assertTrue(d1["execute"])
+        guard.record_outcome(rid, "run_tests", args, summary="1 failed")
+
+        d2 = guard.check(rid, "run_tests", args)
+        self.assertTrue(d2["execute"])
+
+        # 3rd identical call is refused with last summary
+        d3 = guard.check(rid, "run_tests", args)
+        self.assertFalse(d3["execute"])
+        self.assertFalse(d3["stop"])
+        self.assertIn("1 failed", d3["reason"])
+
+        # 4th identical call hits stop_after
+        d4 = guard.check(rid, "run_tests", args)
+        self.assertFalse(d4["execute"])
+        self.assertTrue(d4["stop"])
+
+        # Successful workspace mutation resets the counter
+        guard.record_outcome(rid, "edit_file", {"path": "a.py"}, mutates_workspace=True)
+        d5 = guard.check(rid, "run_tests", args)
+        self.assertTrue(d5["execute"])
+        self.assertEqual(d5["count"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

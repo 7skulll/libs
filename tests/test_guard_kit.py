@@ -157,5 +157,101 @@ class GuardKitTests(unittest.TestCase):
         self.assertIn(".env", profile["filesystem"]["deny_patterns"])
 
 
+class TestGuardKitExtensions(unittest.TestCase):
+    def test_outbound_path_projection_and_leak_guard(self):
+        import tempfile
+        from pathlib import Path
+        from libs.core.errors import ContractViolationError
+        from libs.guard_kit import (
+            guard_outbound_payload,
+            project_workspace_paths,
+            restore_workspace_paths,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            ws.mkdir()
+            resolved_ws = str(ws.resolve())
+            src_dir = Path(tmp) / "secret_src"
+            src_dir.mkdir()
+
+            projected = project_workspace_paths(f"Exit 0\\n{resolved_ws}/app.py", ws)
+            self.assertEqual(projected, "Exit 0\\n/workspace/app.py")
+            restored = restore_workspace_paths("cat /workspace/app.py", ws)
+            self.assertEqual(restored, f"cat {resolved_ws}/app.py")
+
+            safe = guard_outbound_payload(
+                {"msg": f"edited {resolved_ws}/a.py"},
+                workspace_root=ws,
+                protected_paths=[src_dir],
+            )
+            self.assertEqual(safe["msg"], "edited /workspace/a.py")
+
+            with self.assertRaises(ContractViolationError):
+                guard_outbound_payload(
+                    {"msg": f"leaked {src_dir.resolve()}/core.py"},
+                    workspace_root=ws,
+                    protected_paths=[src_dir],
+                )
+
+    def test_grade_write_intent_and_failure_taxonomy(self):
+        import tempfile
+        from pathlib import Path
+        from libs.guard_kit import classify_tool_failure, grade_write_intent, is_sensitive_config_path
+
+        self.assertTrue(is_sensitive_config_path(".github/workflows/ci.yml"))
+        self.assertTrue(is_sensitive_config_path(".env.local"))
+        self.assertFalse(is_sensitive_config_path("src/app.py"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            (ws / "existing.txt").write_text("hi", encoding="utf-8")
+
+            g_new = grade_write_intent("write_file", {"path": "new.txt"}, ws)
+            self.assertFalse(g_new["requires_approval"])
+
+            g_over = grade_write_intent("write_file", {"path": "existing.txt"}, ws)
+            self.assertTrue(g_over["requires_approval"])
+            self.assertEqual(g_over["reason"], "overwrite")
+
+            g_sens = grade_write_intent("write_file", {"path": ".husky/pre-commit"}, ws)
+            self.assertTrue(g_sens["requires_approval"])
+            self.assertEqual(g_sens["reason"], "sensitive")
+
+            g_esc = grade_write_intent("write_file", {"path": "../outside.txt"}, ws)
+            self.assertTrue(g_esc["requires_approval"])
+            self.assertEqual(g_esc["reason"], "outside")
+
+        unk = classify_tool_failure("outcome_unknown", attempt=2)
+        self.assertFalse(unk["retryable"])
+        self.assertEqual(unk["attempt"], 2)
+        self.assertTrue(classify_tool_failure("execution_failed")["retryable"])
+
+    def test_validate_skill_archive_md_and_zip(self):
+        from io import BytesIO
+        from zipfile import ZipFile
+        from libs.core.errors import InputInvalidError
+        from libs.guard_kit import validate_skill_archive
+
+        md = b"---\nname: demo-skill\ndescription: Helpful skill\n---\n# Body\nDo steps.\n"
+        parsed = validate_skill_archive("SKILL.md", md)
+        self.assertEqual(parsed["name"], "demo-skill")
+        self.assertEqual(len(parsed["sha256"]), 64)
+
+        buf = BytesIO()
+        with ZipFile(buf, "w") as zf:
+            zf.writestr("demo/SKILL.md", md)
+            zf.writestr("demo/notes.txt", b"extra")
+        parsed_zip = validate_skill_archive("demo.zip", buf.getvalue())
+        self.assertEqual(set(parsed_zip["files"].keys()), {"SKILL.md", "notes.txt"})
+
+        # Zip-slip rejected
+        bad = BytesIO()
+        with ZipFile(bad, "w") as zf:
+            zf.writestr("../SKILL.md", md)
+        with self.assertRaises(InputInvalidError):
+            validate_skill_archive("bad.zip", bad.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

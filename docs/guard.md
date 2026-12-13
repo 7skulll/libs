@@ -38,6 +38,10 @@
 - `authorize_credential_use(credential_ref, target_url, broker_policy, *, method="GET") -> dict` — Credential Broker 域名/方法/路径前缀鉴权
 - `build_sandbox_profile(*, workspace_root, writable_paths=None, read_only_paths=None, denied_paths=None, allowed_domains=None, allow_network=False) -> dict` — 生成标准化沙箱隔离策略 JSON
 - `build_audit_event(*, action, decision, actor, tool_name="", reason="", timestamp=None, metadata=None) -> dict` — 构造自动脱敏的 UTC 安全审计事件
+- `project_workspace_paths(text, workspace_root, *, virtual_root="/workspace") -> str` / `restore_workspace_paths(...) -> str` / `guard_outbound_payload(payload, *, workspace_root=None, protected_paths=(), virtual_root="/workspace") -> Any` — 虚拟工作区路径投影、还原与模型出口路径泄露阻断（残留真实/受保护路径抛 `ContractViolationError`）
+- `is_sensitive_config_path(relative) -> bool` / `grade_write_intent(tool_name, arguments, workspace_root) -> dict` — 按不可逆性分级文件写入（新建普通文件放行，覆盖/补丁/越界/敏感钩子配置路径要求审批）
+- `classify_tool_failure(code, *, attempt=None, details=None) -> dict` — 标准八类工具调用失败分类（`outcome_unknown` 明确标记 `retryable=False`）
+- `validate_skill_archive(filename, data, *, max_bytes=2MB, max_entries=100, max_skill_md_bytes=64KB) -> dict` — 纯内存校验 `SKILL.md` 与技能 ZIP 包，防 zip-bomb/zip-slip/符号链接并计算确定性 SHA-256
 
 ## 组合示例
 

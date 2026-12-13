@@ -78,6 +78,7 @@
 | 标记数据来源、信任度、污点传播 | `libs.guard_kit.tag_value`、`libs.guard_kit.propagate_taint` | 跟踪数据来源、信任度和敏感度 | [数据血缘与信息流](docs/guard.md#数据血缘与信息流) |
 | 工具调用门禁、凭证授权 | `libs.guard_kit.evaluate_tool_call`、`libs.guard_kit.authorize_credential_use` | 检查工具或凭证调用是否符合项目策略 | [工具与凭证决策](docs/guard.md#工具与凭证决策) |
 | 检测密钥、敏感数据脱敏、审计日志 | `libs.guard_kit.scan_secrets`、`libs.guard_kit.redact_secrets` | 脱敏敏感内容并生成审计事件 | [脱敏与审计](docs/guard.md#脱敏与审计) |
+| 虚拟工作区路径投影、出口防泄露、写操作不可逆分级、失败八类分类、Skill 包校验 | `libs.guard_kit.guard_outbound_payload`、`libs.guard_kit.grade_write_intent`、`libs.guard_kit.classify_tool_failure`、`libs.guard_kit.validate_skill_archive` | 阻断真实路径泄露、按不可逆性分级写入、禁止 `outcome_unknown` 盲目重试、纯内存校验 Skill 包 | [公开接口](docs/guard.md#公开接口) |
 
 ### 多 Agent 与长程编排
 
@@ -88,6 +89,7 @@
 | 多 Agent 派单信封、结构化回执、决策门禁 | `libs.orchestration_kit.build_dispatch_envelope`、`libs.orchestration_kit.DecisionStore` | 隔离传递任务目标与客观回执，挂起并裁决人工/协调者决策门禁 | [交接信封与决策门禁](docs/orchestration.md#交接信封与决策门禁) |
 | Git Worktree 隔离、并行分支、合并冲突预检 | `libs.orchestration_kit.create_task_worktree`、`libs.orchestration_kit.check_merge_cleanliness`、`libs.orchestration_kit.detect_branch_overlaps` | 为并行编码 Agent 分配独立 worktree，只读预检多分支重叠与合并冲突 | [Git Worktree 隔离](docs/orchestration.md#git-worktree-隔离) |
 | 文件所有权隔离、越界检查、停滞与死循环检测 | `libs.orchestration_kit.validate_scope_isolation`、`libs.orchestration_kit.verify_worktree_scope`、`libs.orchestration_kit.detect_orchestration_stall` | 派单前防文件范围重叠、交付后验越界，检测死锁与重复失败循环 | [文件所有权与停滞检测](docs/orchestration.md#文件所有权与停滞检测) |
+| 增量工作区 SHA-256 快照、非 Git 文件差异、单 Run 重复调用防循环 | `libs.orchestration_kit.snapshot_workspace_manifest`、`libs.orchestration_kit.diff_workspace_manifests`、`libs.orchestration_kit.RepeatCallGuard` | 复用未变文件摘要做有界目录 diff；单 Run 连续相同调用拒绝且写操作后自动重置 | [增量工作区清单与单 Run 防循环守卫](docs/orchestration.md#增量工作区清单与单-run-防循环守卫) |
 
 ### 测试验证与 AI 评测
 
@@ -95,6 +97,16 @@
 |---|---|---|---|
 | JUnit XML、pytest/Surefire 报告、测试回归差分、漏跑检测 | `libs.verify_kit.parse_junit_cases`、`libs.verify_kit.diff_test_runs` | 归一多框架测试报告，按精确用例键识别新增失败、恢复与未运行用例 | [测试报告解析与回归差分](docs/verify.md#junit-报告解析与回归差分) |
 | A/B 评测配对、样本覆盖审计、配对 Bootstrap 置信区间 | `libs.eval_kit.align_eval_cases`、`libs.eval_kit.paired_delta_interval` | 严格按用例 ID 与评测协议对齐 A/B 结果，计算固定种子配对差分与置信区间 | [配对对齐与置信区间](docs/eval.md#配对对齐与置信区间) |
+| 二元通过率 Wilson/Newcombe 区间、防篡改预登记、严格漂移回放 Cassette、RAG IR 指标 | `libs.eval_kit.compare_binary_arms`、`libs.eval_kit.freeze_protocol`、`libs.eval_kit.ReplayCassette`、`libs.eval_kit.compute_ir_metrics` | 计算两臂二元通过率区间、冻结校验预登记协议、严格检测回放漂移并统计 P/R/MRR/NDCG@K 与拒答率 | [公开接口](docs/eval.md#公开接口) |
+
+### RAG 检索与上下文装配
+
+| 任务词 | 公开入口 | 适用场景 | 领域说明 |
+|---|---|---|---|
+| 零依赖 Token 估算、头尾保留中间截断 | `libs.rag_kit.estimate_tokens`、`libs.rag_kit.truncate_middle` | 估算中英文 token 数并在换行边界对齐截断超长工具输出 | [Token 估算与中间截断](docs/rag.md#token-估算与中间截断) |
+| 结构感知切片、表格/代码按行切分、重叠对齐 | `libs.rag_kit.split_text`、`libs.rag_kit.chunk_blocks` | 按标题/表格/代码结构与 token 预算递归切片并消除尾块碎片 | [结构感知文档切片](docs/rag.md#结构感知文档切片) |
+| 多路 RRF 融合、精确去重、近重复软降权 | `libs.rag_kit.fuse_ranked_lists`、`libs.rag_kit.dedupe_candidates`、`libs.rag_kit.diversify_candidates` | 融合向量与关键词召回列表，保留出处并对近重复做 5-gram 软降权 | [多路召回融合与近重复软降权](docs/rag.md#多路召回融合与近重复软降权) |
+| KMP 切片重叠拼接、严格引用协议校验与渲染 | `libs.rag_kit.join_fragments`、`libs.rag_kit.parse_grounded_answer`、`libs.rag_kit.render_grounded_answer` | 去除相邻切片重叠、校验 JSON 来源编号并由服务端渲染 `[1][2]` 引用 | [严格来源引用协议与渲染](docs/rag.md#严格来源引用协议与渲染) |
 
 ### 音视频制作
 
@@ -122,6 +134,7 @@
 | 卡片文字溢出、字体、字号 | `libs.image_kit.fit_text_in_box` | 用给定字体测量并寻找可容纳字幕或排版文字的字号 | [文字适配](docs/image.md#文字适配) |
 | PDF 截图、PDF 页面、坐标裁图 | `libs.document_kit.render_pdf_region` | 将指定页或矩形区域渲染成 PNG | [PDF 区域渲染](docs/document.md#pdf-区域渲染) |
 | Markdown 大纲、标题树、列表层级 | `libs.document_kit.parse_markdown_outline` | 提取文档结构供导图、导航或后续渲染使用 | [Markdown 大纲](docs/document.md#markdown-大纲) |
+| 多格式文档解析、PDF/Word/Excel 文本块、表头展平 | `libs.document_kit.parse_document` | 将 TXT/MD/PDF/DOCX/XLSX 解析为带标题层级与页码的结构化文本块 | [多格式结构化文档解析](docs/document.md#多格式结构化文档解析) |
 | 字数、中英混排、文案长度 | `libs.content_kit.count_text`、`libs.content_kit.check_text_length` | 统计指定口径并校验长度区间 | [文字计数与检查](docs/content.md#中英混排计数) |
 
 ## 引入与运行
@@ -132,7 +145,7 @@
 python3 -m pip install -e /path/to/libs-checkout
 ```
 
-图像编码和字体测量、PDF 渲染、Markdown 大纲分别使用可选依赖组 `image`、`pdf`、`outline`。按需在安装路径后追加依赖组，或在直接使用源码的环境中安装相应依赖。音视频写出需要 PATH 中的 FFmpeg，或由调用方传入二进制路径。
+图像编码和字体测量、PDF 渲染、Markdown 大纲、多格式文档文本解析（PDF/DOCX/XLSX）分别使用可选依赖组 `image`、`pdf`、`outline`、`documents`。按需在安装路径后追加依赖组，或在直接使用源码的环境中安装相应依赖。音视频写出需要 PATH 中的 FFmpeg，或由调用方传入二进制路径。
 
 ```bash
 python3 -m pip install -e '/path/to/libs-checkout[image,pdf,outline]'
@@ -168,6 +181,7 @@ git -C libs checkout --detach '<commit-sha>'
 - `libs.orchestration_kit` [多 Agent 与长程编排领域说明](docs/orchestration.md)
 - `libs.verify_kit` [测试验证与回归领域说明](docs/verify.md)
 - `libs.eval_kit` [AI 评测与配对统计领域说明](docs/eval.md)
+- `libs.rag_kit` [RAG 检索与上下文装配领域说明](docs/rag.md)
 - `libs.media_kit` [音视频制作领域说明](docs/media.md)
 - `libs.image_kit` [图像制作领域说明](docs/image.md)
 - `libs.document_kit` [文档制作领域说明](docs/document.md)

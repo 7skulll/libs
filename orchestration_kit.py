@@ -9,11 +9,17 @@
 from __future__ import annotations
 
 import copy
+import errno
 import fnmatch
+import hashlib
 import heapq
+import json
+import os
 import pathlib
 import re
+import stat
 import subprocess
+from threading import Lock
 import uuid
 from datetime import datetime, timedelta
 from typing import Any, Literal, Sequence
@@ -1275,6 +1281,344 @@ def detect_orchestration_stall(
     }
 
 
+# ---------------------------------------------------------------------------
+# 6. Incremental Workspace SHA-256 Manifest & Diff (Symlink-Safe, Bounded)
+# ---------------------------------------------------------------------------
+
+DEFAULT_MANIFEST_MAX_FILES = 50_000
+DEFAULT_MANIFEST_MAX_BYTES = 2 * 1024 * 1024 * 1024
+
+
+class ManifestCache:
+    """进程内线程安全文件摘要缓存，按 ``(dev, ino, size, mtime_ns, ctime_ns)`` 复用未变文件 SHA-256。"""
+
+    def __init__(self, limit: int = DEFAULT_MANIFEST_MAX_FILES) -> None:
+        if type(limit) is not int or limit < 1:
+            raise InputInvalidError("limit must be a positive integer")
+        self._entries: dict[str, tuple[tuple[int, ...], str]] = {}
+        self._limit = limit
+        self._lock = Lock()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+    def lookup(self, path: str, metadata: tuple[int, ...]) -> str | None:
+        with self._lock:
+            entry = self._entries.get(path)
+        return entry[1] if entry is not None and entry[0] == metadata else None
+
+    def remember(self, path: str, metadata: tuple[int, ...], digest: str) -> None:
+        with self._lock:
+            self._entries[path] = (metadata, digest)
+            if len(self._entries) > self._limit:
+                for stale in list(self._entries)[: max(1, self._limit // 2)]:
+                    del self._entries[stale]
+
+    def retain(self, seen: set[str]) -> None:
+        with self._lock:
+            for path in [known for known in self._entries if known not in seen]:
+                del self._entries[path]
+
+
+class _NotRegularFile(Exception):
+    pass
+
+
+def _stat_metadata(info: os.stat_result) -> tuple[int, ...]:
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _os_error_reason(error: OSError) -> str:
+    if isinstance(error, FileNotFoundError):
+        return "disappeared_during_scan"
+    if isinstance(error, PermissionError):
+        return "permission_denied"
+    if error.errno == errno.ELOOP:
+        return "symlink"
+    return type(error).__name__
+
+
+def _hash_regular_file_nofollow(path: pathlib.Path) -> tuple[str | None, str | None]:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        return None, _os_error_reason(exc)
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            return None, None
+        digest = hashlib.sha256()
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        after = os.fstat(fd)
+    except OSError as exc:
+        return None, _os_error_reason(exc)
+    finally:
+        os.close(fd)
+
+    if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
+        after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns
+    ):
+        return None, "changed_during_scan"
+    try:
+        current = path.lstat()
+    except OSError as exc:
+        return None, _os_error_reason(exc)
+    if (before.st_dev, before.st_ino) != (current.st_dev, current.st_ino):
+        return None, "changed_during_scan"
+    return digest.hexdigest(), None
+
+
+def snapshot_workspace_manifest(
+    root: pathlib.Path | str,
+    *,
+    cache: ManifestCache | None = None,
+    max_files: int = DEFAULT_MANIFEST_MAX_FILES,
+    max_hash_bytes: int = DEFAULT_MANIFEST_MAX_BYTES,
+) -> dict[str, Any]:
+    """对目录生成有界、防软链逃逸的相对路径 SHA-256 文件清单；不完整扫描显式标出 ``complete=False``。
+
+    副作用：只读遍历目录与文件内容；若传入 ``cache`` 会更新其内存条目。
+    失败：``root`` 非目录或上限参数非法时抛 ``InputInvalidError``。
+    """
+    if type(max_files) is not int or max_files < 1:
+        raise InputInvalidError("max_files must be a positive integer")
+    if type(max_hash_bytes) is not int or max_hash_bytes < 1:
+        raise InputInvalidError("max_hash_bytes must be a positive integer")
+    root_path = pathlib.Path(root).expanduser()
+    if not root_path.is_dir():
+        raise InputInvalidError(f"root must be an existing directory: {root_path}")
+
+    issues: list[dict[str, str]] = []
+    skipped_symlinks = 0
+    total_bytes = 0
+    candidates: list[tuple[str, pathlib.Path, os.stat_result]] = []
+
+    def _walk_error(error: OSError) -> None:
+        rel = str(pathlib.Path(error.filename).relative_to(root_path)) if error.filename else "."
+        issues.append({"path": rel, "reason": type(error).__name__})
+
+    for directory, dirnames, filenames in os.walk(
+        root_path, topdown=True, followlinks=False, onerror=_walk_error
+    ):
+        dirnames.sort()
+        filenames.sort()
+        for name in list(dirnames):
+            p = pathlib.Path(directory) / name
+            try:
+                if p.is_symlink():
+                    dirnames.remove(name)
+                    skipped_symlinks += 1
+            except OSError as exc:
+                dirnames.remove(name)
+                issues.append({"path": p.relative_to(root_path).as_posix(), "reason": type(exc).__name__})
+
+        over_limit = False
+        for name in filenames:
+            p = pathlib.Path(directory) / name
+            rel = p.relative_to(root_path).as_posix()
+            if len(candidates) >= max_files or total_bytes >= max_hash_bytes:
+                issues.append({"path": rel, "reason": "scan_limit"})
+                over_limit = True
+                break
+            try:
+                info = p.lstat()
+            except OSError as exc:
+                issues.append({"path": rel, "reason": _os_error_reason(exc)})
+                continue
+            if stat.S_ISLNK(info.st_mode):
+                skipped_symlinks += 1
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            if total_bytes + info.st_size > max_hash_bytes:
+                issues.append({"path": rel, "reason": "scan_limit"})
+                over_limit = True
+                break
+            candidates.append((rel, p, info))
+            total_bytes += info.st_size
+        if over_limit:
+            break
+
+    digests: dict[str, str] = {}
+    reused: set[str] = set()
+    for rel, p, info in candidates:
+        remembered = cache.lookup(rel, _stat_metadata(info)) if cache is not None else None
+        if remembered is not None:
+            digests[rel] = remembered
+            reused.add(rel)
+        else:
+            digest, problem = _hash_regular_file_nofollow(p)
+            if digest is not None:
+                digests[rel] = digest
+            elif problem == "symlink":
+                skipped_symlinks += 1
+            elif problem is not None:
+                issues.append({"path": rel, "reason": problem})
+
+    entries: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for rel, p, info in candidates:
+        digest = digests.get(rel)
+        if digest is None:
+            continue
+        meta = _stat_metadata(info)
+        if rel in reused:
+            try:
+                if _stat_metadata(p.lstat()) != meta:
+                    issues.append({"path": rel, "reason": "changed_during_scan"})
+                    continue
+            except OSError as exc:
+                issues.append({"path": rel, "reason": _os_error_reason(exc)})
+                continue
+        entries.append({"path": rel, "size": info.st_size, "sha256": digest})
+        seen.add(rel)
+        if cache is not None:
+            cache.remember(rel, meta, digest)
+
+    complete = not issues
+    if cache is not None and complete:
+        cache.retain(seen)
+    return {
+        "files": entries,
+        "complete": complete,
+        "issues": issues,
+        "skipped_symlinks": skipped_symlinks,
+    }
+
+
+def diff_workspace_manifests(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
+    """比较前后两次工作区清单；仅当对侧扫描完整时才断言新增或删除，两侧均出现的文件始终比较哈希变更。"""
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        raise InputInvalidError("before and after must be manifest dicts")
+    old = {item["path"]: item for item in before.get("files", [])}
+    new = {item["path"]: item for item in after.get("files", [])}
+    before_complete = bool(before.get("complete"))
+    after_complete = bool(after.get("complete"))
+
+    added = [new[p] for p in sorted(new.keys() - old.keys())] if before_complete else []
+    deleted = [old[p] for p in sorted(old.keys() - new.keys())] if after_complete else []
+    modified = [
+        {"path": p, "before": old[p], "after": new[p]}
+        for p in sorted(old.keys() & new.keys())
+        if old[p]["sha256"] != new[p]["sha256"]
+    ]
+    return {
+        "complete": before_complete and after_complete,
+        "added": added,
+        "modified": modified,
+        "deleted": deleted,
+        "counts": {"added": len(added), "modified": len(modified), "deleted": len(deleted)},
+    }
+
+
+# ---------------------------------------------------------------------------
+# 7. Per-Run Repeat Tool Call Loop Guard
+# ---------------------------------------------------------------------------
+
+
+class RepeatCallGuard:
+    """单 Run 重复工具调用防循环守卫：连续相同调用第 ``limit`` 次拒绝，成功写操作自动重置计数。"""
+
+    def __init__(
+        self,
+        *,
+        limit: int = 3,
+        stop_after: int = 2,
+        identity_fields: dict[str, tuple[str, ...]] | None = None,
+        summary_chars: int = 600,
+    ) -> None:
+        if type(limit) is not int or (limit != 0 and limit < 2):
+            raise InputInvalidError("limit must be 0 (disabled) or an integer >= 2")
+        if type(stop_after) is not int or stop_after < 1:
+            raise InputInvalidError("stop_after must be a positive integer")
+        self.limit = limit
+        self.stop_after = stop_after
+        self.identity_fields = dict(identity_fields or {"read_file": ("path", "offset", "limit")})
+        self.summary_chars = summary_chars
+        self._attempts: dict[str, dict[str, dict[str, Any]]] = {}
+
+    def release(self, run_id: str) -> None:
+        self._attempts.pop(str(run_id), None)
+
+    def signature(self, tool_name: str, arguments: dict[str, Any] | None) -> str:
+        args = arguments if isinstance(arguments, dict) else {}
+        keys = self.identity_fields.get(tool_name)
+        normalized = {k: args.get(k) for k in keys} if keys is not None else dict(args)
+        encoded = json.dumps(
+            normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str
+        )
+        return f"{tool_name}\0{encoded}"
+
+    def check(
+        self,
+        run_id: str,
+        tool_name: str,
+        arguments: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        sig = self.signature(tool_name, arguments)
+        sig_hash = hashlib.sha256(sig.encode("utf-8")).hexdigest()[:16]
+        if self.limit == 0:
+            return {"execute": True, "stop": False, "count": 0, "refusals": 0, "signature": sig_hash, "reason": ""}
+        rid = str(run_id)
+        entry = self._attempts.setdefault(rid, {}).setdefault(
+            sig, {"count": 0, "refused": 0, "summary": None}
+        )
+        entry["count"] += 1
+        if entry["count"] < self.limit:
+            return {
+                "execute": True,
+                "stop": False,
+                "count": entry["count"],
+                "refusals": entry["refused"],
+                "signature": sig_hash,
+                "reason": "",
+            }
+        entry["refused"] += 1
+        lines = [
+            f"Repeated tool call: {tool_name} with identical arguments requested "
+            f"{entry['count']} times without a workspace mutation in between."
+        ]
+        if entry["summary"]:
+            lines.append(f"Last result:\n{entry['summary']}")
+        return {
+            "execute": False,
+            "stop": entry["refused"] >= self.stop_after,
+            "count": entry["count"],
+            "refusals": entry["refused"],
+            "signature": sig_hash,
+            "reason": "\n".join(lines),
+        }
+
+    def record_outcome(
+        self,
+        run_id: str,
+        tool_name: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        mutates_workspace: bool = False,
+        is_error: bool = False,
+        outcome_unknown: bool = False,
+        summary: str | None = None,
+    ) -> None:
+        if self.limit == 0:
+            return
+        rid = str(run_id)
+        if mutates_workspace and not is_error and not outcome_unknown:
+            self._attempts.pop(rid, None)
+            return
+        sig = self.signature(tool_name, arguments)
+        entry = self._attempts.get(rid, {}).get(sig)
+        if entry is not None and entry["summary"] is None and summary:
+            text = str(summary)
+            entry["summary"] = (
+                text if len(text) <= self.summary_chars else text[: self.summary_chars] + "\n[…truncated]"
+            )
+
+
 __all__ = [
     "TASK_STATUSES",
     "WORKER_RESULT_STATUSES",
@@ -1296,4 +1640,8 @@ __all__ = [
     "validate_scope_isolation",
     "verify_worktree_scope",
     "detect_orchestration_stall",
+    "ManifestCache",
+    "snapshot_workspace_manifest",
+    "diff_workspace_manifests",
+    "RepeatCallGuard",
 ]

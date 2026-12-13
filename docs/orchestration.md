@@ -117,4 +117,9 @@ with TemporaryDirectory() as directory:
     assert ledger.ready_tasks() == ["t2"]
 ```
 
+## 增量工作区清单与单 Run 防循环守卫
+
+- `ManifestCache`、`snapshot_workspace_manifest(root, *, cache=None, max_files=50_000, max_hash_bytes=2GB) -> dict`、`diff_workspace_manifests(before, after) -> dict`：对非 Git 目录生成有界、防符号链接逃逸的 SHA-256 文件清单，按 `(dev, ino, size, mtime_ns, ctime_ns)` 复用未变文件摘要；仅在完整扫描下断言新增/删除，扫描期竞态修改显式记入 `issues`。
+- `RepeatCallGuard(limit=3, stop_after=2)`：统计单次 run 内部连续相同工具调用，第 `limit` 次拒绝并附带上次结果摘要，累计拒绝达 `stop_after` 时要求终止；一旦发生成功的写操作（`mutates_workspace=True` 且无错、非 `outcome_unknown`），立即重置该 run 的计数，避免把“改代码后重跑测试”误判为死循环。
+
 [查看 orchestration_kit 实现](../orchestration_kit.py)

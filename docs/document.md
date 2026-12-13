@@ -36,3 +36,20 @@ from libs.document_kit import parse_markdown_outline
 outline = parse_markdown_outline("# 主题\n- 证据\n  - 原始图\n")
 assert outline[0]["children"][0]["children"][0]["text"] == "原始图"
 ```
+
+## 多格式结构化文档解析
+
+- `parse_document(extension_or_name, data, *, options=None) -> list[DocumentBlock]` 将 TXT、Markdown、PDF、DOCX、XLSX 字节解析为有序的 `DocumentBlock(text, heading, kind, page, heading_level, order)`。
+- `kind` 取值 `text`、`table`、`list`、`code`；`heading` 为层级路径（如 `第三章 > 3.1 请假制度`）；表格统一按 `"表头: 值; 表头: 值"` 逐行展平，防止后续切片丢失列名。
+- `ParseOptions` 控制 `pdf_layout_mode`、`remove_header_footer`、`remove_toc`、`table_context_chars` 与 `max_block_chars`（默认 40,000，超长单块截断并附省略标记）。
+- TXT 与 Markdown 仅使用标准库（UTF-8-SIG / GB18030 回退）；PDF / DOCX / XLSX 分别按需延迟导入 `pypdf`、`python-docx`、`openpyxl`（可选依赖组 `documents`），缺依赖抛 `SourceUnavailableError`。旧版 `.doc/.xls/.ppt`、密码保护或扫描版无文本层 PDF、损坏文件与空文档抛 `InputInvalidError`。纯内存解析，无文件或网络副作用。
+
+```python
+from libs.document_kit import parse_document
+
+md = "# 第一章\n## 1.1 费用\n| 项目 | 金额 |\n| --- | --- |\n| 差旅 | 500 |\n".encode("utf-8")
+blocks = parse_document("policy.md", md)
+assert blocks[0].kind == "table"
+assert blocks[0].heading == "第一章 > 1.1 费用"
+assert "项目: 差旅; 金额: 500" in blocks[0].text
+```

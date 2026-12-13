@@ -1,16 +1,22 @@
-"""libs/eval_kit.py — AI 与 Agent A/B 评测配对对齐及确定性置信区间原语（仅依赖标准库与 libs.core）。
+"""libs/eval_kit.py — AI 与 Agent 评测统计、预登记协议、严格回放与 IR 指标原语（仅依赖标准库与 libs.core）。
 
 提供：
-1. ``align_eval_cases``：按用例 ID 与评测协议严格配对基线与候选结果，显式暴露缺失、重复键与协议失配；
-2. ``paired_delta_interval``：固定随机种子的配对自助法（paired bootstrap）均值差分与置信区间估计。
+1. ``align_eval_cases`` / ``paired_delta_interval``：A/B 严格配对对齐与固定种子配对 Bootstrap 置信区间；
+2. ``wilson_interval`` / ``newcombe_diff_interval`` / ``compare_binary_arms``：二元通过率区间与三类缺失分离对比；
+3. ``canonical_sha256`` / ``freeze_protocol`` / ``verify_protocol``：防篡改评测预登记协议冻结与校验；
+4. ``fingerprint_request`` / ``ReplayCassette``：严格漂移检测的确定性录制/回放；
+5. ``compute_ir_metrics`` / ``compute_judgment_coverage`` / ``summarize_rag_eval``：RAG 检索 IR 指标与拒答口径汇总。
 """
 from __future__ import annotations
 
+from copy import deepcopy
+import hashlib
+import json
 import math
 import random
 from typing import Any, Sequence
 
-from libs.core.errors import InputInvalidError
+from libs.core.errors import ContractViolationError, InputInvalidError
 
 
 def _finite_score(value: Any) -> float | None:
@@ -271,7 +277,430 @@ def paired_delta_interval(
     }
 
 
+# ---------------------------------------------------------------------------
+# 2. Binary Pass-Rate Intervals (Wilson / Newcombe) & Arm Comparison
+# ---------------------------------------------------------------------------
+
+VALID_TRIAL_VERDICTS: frozenset[str] = frozenset({"pass", "fail", "inconclusive", "infra_error"})
+
+
+def wilson_interval(successes: int, total: int, *, z: float = 1.96) -> tuple[float, float] | None:
+    """计算单个二元通过率的 Wilson 得分区间；无有效分母时返回 ``None``。"""
+    if type(successes) is not int or type(total) is not int or successes < 0 or total < 0 or successes > total:
+        raise InputInvalidError("successes and total must be non-negative ints with successes <= total")
+    if isinstance(z, bool) or not isinstance(z, (int, float)) or not math.isfinite(z) or z <= 0:
+        raise InputInvalidError("z must be a positive finite number")
+    if total == 0:
+        return None
+    phat = successes / total
+    z2 = z * z
+    denom = 1.0 + z2 / total
+    centre = (phat + z2 / (2.0 * total)) / denom
+    spread = z * math.sqrt(phat * (1.0 - phat) / total + z2 / (4.0 * total * total)) / denom
+    return (round(max(0.0, centre - spread), 4), round(min(1.0, centre + spread), 4))
+
+
+def newcombe_diff_interval(
+    baseline_successes: int,
+    baseline_total: int,
+    candidate_successes: int,
+    candidate_total: int,
+    *,
+    z: float = 1.96,
+) -> dict[str, Any]:
+    """计算两独立臂二元通过率差（``candidate - baseline``）的 Newcombe 混合得分区间。"""
+    w_base = wilson_interval(baseline_successes, baseline_total, z=z)
+    w_cand = wilson_interval(candidate_successes, candidate_total, z=z)
+    if w_base is None or w_cand is None:
+        return {
+            "baseline_rate": None if baseline_total == 0 else round(baseline_successes / baseline_total, 4),
+            "candidate_rate": None if candidate_total == 0 else round(candidate_successes / candidate_total, 4),
+            "delta": None,
+            "interval": None,
+            "baseline_interval": w_base,
+            "candidate_interval": w_cand,
+        }
+    r_base = baseline_successes / baseline_total
+    r_cand = candidate_successes / candidate_total
+    delta = r_cand - r_base
+    lo_b, hi_b = w_base
+    lo_c, hi_c = w_cand
+    lower = delta - math.sqrt((r_cand - lo_c) ** 2 + (hi_b - r_base) ** 2)
+    upper = delta + math.sqrt((hi_c - r_cand) ** 2 + (r_base - lo_b) ** 2)
+    return {
+        "baseline_rate": round(r_base, 4),
+        "candidate_rate": round(r_cand, 4),
+        "delta": round(delta, 4),
+        "interval": (round(max(-1.0, lower), 4), round(min(1.0, upper), 4)),
+        "baseline_interval": w_base,
+        "candidate_interval": w_cand,
+    }
+
+
+def _summarize_binary_arm(verdicts: Sequence[str], planned: int | None, z: float) -> dict[str, Any]:
+    if isinstance(verdicts, (str, bytes)) or not isinstance(verdicts, Sequence):
+        raise InputInvalidError("verdicts must be a sequence of verdict strings")
+    counts = {"pass": 0, "fail": 0, "inconclusive": 0, "infra_error": 0}
+    for v in verdicts:
+        if v not in VALID_TRIAL_VERDICTS:
+            raise InputInvalidError(f"Unknown verdict {v!r}; expected one of {sorted(VALID_TRIAL_VERDICTS)}")
+        counts[v] += 1
+    denom = counts["pass"] + counts["fail"]
+    rate = counts["pass"] / denom if denom else None
+    missing = max(0, planned - len(verdicts)) if planned is not None else 0
+    return {
+        "planned": planned,
+        "observed": len(verdicts),
+        "missing": missing,
+        "pass": counts["pass"],
+        "fail": counts["fail"],
+        "inconclusive": counts["inconclusive"],
+        "infra_error": counts["infra_error"],
+        "denominator": denom,
+        "rate": None if rate is None else round(rate, 4),
+        "interval": wilson_interval(counts["pass"], denom, z=z),
+    }
+
+
+def compare_binary_arms(
+    baseline_verdicts: Sequence[str],
+    candidate_verdicts: Sequence[str],
+    *,
+    planned: int | None = None,
+    improve_threshold: float = 0.0,
+    regress_threshold: float = 0.0,
+    z: float = 1.96,
+) -> dict[str, Any]:
+    """比较基线与候选臂的重复二元试验结果，显式分离 ``missing`` / ``infra_error`` / ``inconclusive``。
+
+    仅当 Newcombe 区间排除 0 且差值达到预登记门槛时才给出 ``improved`` 或 ``regressed`` 方向。
+    """
+    if planned is not None and (type(planned) is not int or planned < 0):
+        raise InputInvalidError("planned must be a non-negative integer or None")
+    base = _summarize_binary_arm(baseline_verdicts, planned, z)
+    cand = _summarize_binary_arm(candidate_verdicts, planned, z)
+    diff = newcombe_diff_interval(
+        base["pass"], base["denominator"], cand["pass"], cand["denominator"], z=z
+    )
+    delta = diff["delta"]
+    interval = diff["interval"]
+    if delta is None or interval is None:
+        direction = "inconclusive"
+    else:
+        lo, hi = interval
+        if lo > 0 and delta >= improve_threshold:
+            direction = "improved"
+        elif hi < 0 and -delta >= regress_threshold:
+            direction = "regressed"
+        elif lo > 0:
+            direction = "higher_but_below_threshold"
+        elif hi < 0:
+            direction = "lower_but_below_threshold"
+        else:
+            direction = "no_difference_observed"
+
+    return {
+        "baseline": base,
+        "candidate": cand,
+        "delta": delta,
+        "interval": interval,
+        "direction": direction,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 3. Tamper-Evident Protocol Preregistration
+# ---------------------------------------------------------------------------
+
+
+def canonical_sha256(value: Any) -> str:
+    """对 JSON 可序列化对象计算规范化 SHA-256 摘要（排序键、紧凑分隔、保留非 ASCII）。"""
+    encoded = json.dumps(
+        value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def freeze_protocol(protocol: dict[str, Any], *, hash_field: str = "sha256") -> dict[str, Any]:
+    """冻结评测预登记协议：返回带规范化 ``sha256`` 摘要的新字典，不修改原输入。"""
+    if not isinstance(protocol, dict):
+        raise InputInvalidError("protocol must be a dict")
+    if not isinstance(hash_field, str) or not hash_field.strip():
+        raise InputInvalidError("hash_field must be a non-empty string")
+    body = {k: deepcopy(v) for k, v in protocol.items() if k != hash_field}
+    frozen = deepcopy(body)
+    frozen[hash_field] = canonical_sha256(body)
+    return frozen
+
+
+def verify_protocol(document: dict[str, Any], *, hash_field: str = "sha256") -> bool:
+    """校验已冻结的预登记协议是否被篡改；摘要缺失或不匹配时抛 ``ContractViolationError``。"""
+    if not isinstance(document, dict):
+        raise InputInvalidError("document must be a dict")
+    expected = document.get(hash_field)
+    if not isinstance(expected, str) or not expected.strip():
+        raise ContractViolationError(f"Protocol missing non-empty {hash_field!r} digest")
+    body = {k: v for k, v in document.items() if k != hash_field}
+    actual = canonical_sha256(body)
+    if actual != expected:
+        raise ContractViolationError(
+            f"Protocol digest mismatch: expected {expected!r}, computed {actual!r}"
+        )
+    return True
+
+
+# ---------------------------------------------------------------------------
+# 4. Strict-Drift Replay Cassette
+# ---------------------------------------------------------------------------
+
+DEFAULT_NON_SEMANTIC_FIELDS: frozenset[str] = frozenset({
+    "timestamp", "usage", "response_id", "response_model", "duration_ms",
+    "error_message", "details", "artifact", "run_id",
+})
+
+
+def _strip_non_semantic(value: Any, ignored: frozenset[str]) -> Any:
+    if isinstance(value, dict):
+        return {
+            k: _strip_non_semantic(v, ignored)
+            for k, v in value.items()
+            if k not in ignored
+        }
+    if isinstance(value, list):
+        return [_strip_non_semantic(item, ignored) for item in value]
+    return value
+
+
+def fingerprint_request(
+    request: dict[str, Any],
+    *,
+    ignore_fields: Sequence[str] = tuple(DEFAULT_NON_SEMANTIC_FIELDS),
+) -> dict[str, str]:
+    """剔除非语义字段后，为请求的每个顶层组件计算确定性 SHA-256 指纹。"""
+    if not isinstance(request, dict):
+        raise InputInvalidError("request must be a dict")
+    ignored = frozenset(ignore_fields)
+    cleaned = _strip_non_semantic(request, ignored)
+    return {key: canonical_sha256(val) for key, val in sorted(cleaned.items())}
+
+
+class ReplayCassette:
+    """严格漂移检测的顺序录制/回放盒：遇到任何请求组件漂移或耗尽即抛 ``ContractViolationError``，绝不静默回退。"""
+
+    VERSION = 2
+
+    def __init__(self, entries: Sequence[dict[str, Any]]) -> None:
+        if isinstance(entries, (str, bytes)) or not isinstance(entries, Sequence) or not entries:
+            raise InputInvalidError("entries must be a non-empty sequence of dicts")
+        validated: list[dict[str, Any]] = []
+        for idx, entry in enumerate(entries):
+            if not isinstance(entry, dict):
+                raise InputInvalidError(f"entries[{idx}] must be a dict")
+            fp = entry.get("fingerprint")
+            resp = entry.get("response")
+            if not isinstance(fp, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in fp.items()):
+                raise InputInvalidError(f"entries[{idx}].fingerprint must be dict[str, str]")
+            if not isinstance(resp, dict):
+                raise InputInvalidError(f"entries[{idx}].response must be a dict")
+            validated.append({"fingerprint": dict(fp), "response": deepcopy(resp)})
+        self._entries = tuple(validated)
+        self._cursor = 0
+
+    @property
+    def remaining(self) -> int:
+        return len(self._entries) - self._cursor
+
+    def replay(
+        self,
+        request: dict[str, Any],
+        *,
+        ignore_fields: Sequence[str] = tuple(DEFAULT_NON_SEMANTIC_FIELDS),
+    ) -> dict[str, Any]:
+        if self._cursor >= len(self._entries):
+            raise ContractViolationError(
+                f"Cassette exhausted at request index {self._cursor} (total {len(self._entries)})"
+            )
+        actual_fp = fingerprint_request(request, ignore_fields=ignore_fields)
+        expected_entry = self._entries[self._cursor]
+        expected_fp = expected_entry["fingerprint"]
+        drifts: list[dict[str, Any]] = []
+        for key in sorted(set(expected_fp) | set(actual_fp)):
+            if expected_fp.get(key) != actual_fp.get(key):
+                drifts.append(
+                    {"component": key, "expected": expected_fp.get(key), "actual": actual_fp.get(key)}
+                )
+        if drifts:
+            first = drifts[0]
+            raise ContractViolationError(
+                f"Cassette drift at request {self._cursor} component {first['component']!r}: "
+                f"expected {first['expected']!r}, got {first['actual']!r}"
+            )
+        self._cursor += 1
+        return deepcopy(expected_entry["response"])
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "cassette_version": self.VERSION,
+            "entries": [deepcopy(e) for e in self._entries],
+        }
+
+    @classmethod
+    def from_dict(cls, document: dict[str, Any]) -> "ReplayCassette":
+        if not isinstance(document, dict) or document.get("cassette_version") != cls.VERSION:
+            raise InputInvalidError(f"Unsupported cassette_version; expected {cls.VERSION}")
+        return cls(document.get("entries", []))
+
+
+# ---------------------------------------------------------------------------
+# 5. RAG / IR Retrieval Metrics & Judgment Coverage
+# ---------------------------------------------------------------------------
+
+
+def compute_ir_metrics(
+    ranked_ids: Sequence[str],
+    relevant_ids: Sequence[str],
+    *,
+    k: int,
+) -> dict[str, Any] | None:
+    """计算二元检索排序指标（Precision@K / Recall@K / Hit@K / MRR / NDCG@K）。
+
+    按首次出现顺序对 ``ranked_ids`` 去重后截断至 ``k``；若 ``relevant_ids`` 为空返回 ``None``。
+    """
+    if isinstance(ranked_ids, (str, bytes)) or not isinstance(ranked_ids, Sequence):
+        raise InputInvalidError("ranked_ids must be a sequence")
+    if isinstance(relevant_ids, (str, bytes)) or not isinstance(relevant_ids, Sequence):
+        raise InputInvalidError("relevant_ids must be a sequence")
+    if type(k) is not int or k < 1:
+        raise InputInvalidError("k must be a positive integer")
+    gold = {str(x) for x in relevant_ids if str(x)}
+    if not gold:
+        return None
+    ranked = list(dict.fromkeys(str(x) for x in ranked_ids if str(x)))[:k]
+    hits = [i for i, doc_id in enumerate(ranked, start=1) if doc_id in gold]
+    found = len(hits)
+    dcg = sum(1.0 / math.log2(i + 1) for i in hits)
+    ideal = sum(1.0 / math.log2(i + 1) for i in range(1, min(k, len(gold)) + 1))
+    return {
+        "precision": round(found / k, 6),
+        "recall": round(found / len(gold), 6),
+        "hit": int(bool(hits)),
+        "mrr": round(1.0 / hits[0], 6) if hits else 0.0,
+        "ndcg": round(dcg / ideal, 6) if ideal > 0 else 0.0,
+        "relevant_found": found,
+        "relevant_total": len(gold),
+        "returned": len(ranked),
+        "k": k,
+    }
+
+
+def compute_judgment_coverage(
+    ranked_ids: Sequence[str],
+    positive_ids: Sequence[str],
+    *,
+    negative_ids: Sequence[str] = (),
+    judgment_scope: str = "full",
+    k: int,
+) -> dict[str, Any]:
+    """计算前 K 返回结果的标注覆盖率与已标注精确率（支持 ``full`` 与 ``partial`` 局部标注）。"""
+    if type(k) is not int or k < 1:
+        raise InputInvalidError("k must be a positive integer")
+    if judgment_scope not in ("full", "partial"):
+        raise InputInvalidError("judgment_scope must be 'full' or 'partial'")
+    ranked = list(dict.fromkeys(str(x) for x in ranked_ids if str(x)))[:k]
+    positives = {str(x) for x in positive_ids if str(x)}
+    negatives = {str(x) for x in negative_ids if str(x)}
+    judged = set(ranked) if judgment_scope == "full" else (set(ranked) & (positives | negatives))
+    return {
+        "judged": len(judged),
+        "returned": len(ranked),
+        "coverage": round(len(judged) / len(ranked), 6) if ranked else None,
+        "judged_precision": round(len(positives & judged) / len(judged), 6) if judged else None,
+    }
+
+
+def summarize_rag_eval(records: Sequence[dict[str, Any]], *, k: int) -> dict[str, Any]:
+    """汇总 RAG 评测结果集的 IR 指标均值、拒答正确率与误拒率。
+
+    每条记录支持字段：``status``（``completed``/``failed``/``cancelled``）、``expected``（``answerable``/``unanswerable``）、
+    ``judgment_scope``（默认 ``full``）、``ranked_ids``、``relevant_ids``、``answer_status``。
+    """
+    if isinstance(records, (str, bytes)) or not isinstance(records, Sequence):
+        raise InputInvalidError("records must be a sequence of dicts")
+    if type(k) is not int or k < 1:
+        raise InputInvalidError("k must be a positive integer")
+
+    metric_keys = ("precision", "recall", "hit", "mrr", "ndcg")
+    ir_values: list[dict[str, float]] = []
+    completed = failed = cancelled = 0
+    refusal_correct = refusal_total = 0
+    false_refusals = answerable_total = 0
+    partial_label_queries = 0
+
+    for rec in records:
+        if not isinstance(rec, dict):
+            raise InputInvalidError("each record must be a dict")
+        status = rec.get("status", "completed")
+        expected = rec.get("expected", "answerable")
+        scope = rec.get("judgment_scope", "full")
+        if scope == "partial":
+            partial_label_queries += 1
+        if status == "completed":
+            completed += 1
+        elif status == "failed":
+            failed += 1
+        elif status == "cancelled":
+            cancelled += 1
+
+        if expected == "answerable" and scope == "full" and status in ("completed", "failed"):
+            m = compute_ir_metrics(
+                rec.get("ranked_ids", ()), rec.get("relevant_ids", ()), k=k
+            )
+            ir_values.append(m if m is not None else dict.fromkeys(metric_keys, 0.0))
+
+        if status == "completed" and "answer_status" in rec:
+            ans_status = rec["answer_status"]
+            if expected == "unanswerable" and scope == "full":
+                refusal_total += 1
+                if ans_status == "insufficient_evidence":
+                    refusal_correct += 1
+            elif expected == "answerable":
+                answerable_total += 1
+                if ans_status == "insufficient_evidence":
+                    false_refusals += 1
+
+    mean_metrics = {
+        key: round(sum(v[key] for v in ir_values) / len(ir_values), 6) if ir_values else None
+        for key in metric_keys
+    }
+    return {
+        "k": k,
+        "metrics": mean_metrics,
+        "metric_queries": len(ir_values),
+        "completed": completed,
+        "failed": failed,
+        "cancelled": cancelled,
+        "refusal_correct": refusal_correct,
+        "refusal_total": refusal_total,
+        "false_refusals": false_refusals,
+        "answerable_total": answerable_total,
+        "partial_label_queries": partial_label_queries,
+    }
+
+
 __all__ = [
+    "DEFAULT_NON_SEMANTIC_FIELDS",
+    "ReplayCassette",
+    "VALID_TRIAL_VERDICTS",
     "align_eval_cases",
+    "canonical_sha256",
+    "compare_binary_arms",
+    "compute_ir_metrics",
+    "compute_judgment_coverage",
+    "fingerprint_request",
+    "freeze_protocol",
+    "newcombe_diff_interval",
     "paired_delta_interval",
+    "summarize_rag_eval",
+    "verify_protocol",
+    "wilson_interval",
 ]
