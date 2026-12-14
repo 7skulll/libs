@@ -35,17 +35,41 @@
 - `overlay_visual_layer(base_video_path, overlay_path, output_path, *, start_sec=0.0, end_sec=None, x="(W-w)/2", y="(H-h)/2", scale_width=None, scale_height=None, opacity=1.0, fade_in_sec=0.0, fade_out_sec=0.0, overlay_is_still=False, ...)` 将透明通道动效视频、PNG 贴纸或画中画按指定时空区间与淡入淡出叠合到主视频。
 - `apply_color_grade(video_path, output_path, *, lut_path=None, brightness=0.0, contrast=1.0, saturation=1.0, gamma=1.0, vignette=0.0, grain=0.0, ...)` 应用 `.cube` 3D LUT、色度微调、暗角与胶片颗粒，并统一输出 `bt709` 色彩空间。
 
-## 确定性 HTML/SVG 逐帧渲染
+## 2D 虚拟摄像机纯计算原语
 
-- `render_html_frames(html_source, output_path, *, width, height, fps=30, duration_frames, props=None, transparent=False, webgl=False, crf=18, timeout_seconds=300.0, ffmpeg_bin="ffmpeg") -> pathlib.Path`
-  - 启动无头 Chromium 逐帧调用 `window.seekFrame(frame, fps, props)`（支持 `async`）并管道直喂 FFmpeg；设 `webgl=True` 时自动附加 `--enable-webgl`、`--ignore-gpu-blocklist`、`--enable-unsafe-swiftshader` 以支持 Three.js 等 3D 场景渲染。
+均仅使用标准库，无 I/O，不修改输入：
+
+- `eval_camera(frame, keyframes, *, viewport, mode="smooth_zoom", rho=1.4142135623730951, shake=None) -> dict` 按帧计算 2D 虚拟摄像机状态（`x`/`y`/`zoom`/`rotation_deg`）、锁死 `transform-origin: 0 0` 的 `css_transform` 与 `visible_world_rect`。强制校验关键帧单调递增且不重叠；`mode="smooth_zoom"` 走 Van Wijk & Nuij / D3 `interpolateZoom` 双曲弧线（自动先拉远再落焦），`mode="direct"` 走对数缩放 + 常规缓动；`shake` 支持确定性正弦微漂移。
+- `frame_to_fit_box(box, *, viewport, padding=0.12) -> dict` 输入世界包围盒 `(x0, y0, x1, y1)`，反推将其居中框入视口并保留边距的 `{"x", "y", "zoom"}`。
+- `eval_parallax(camera_state, *, depth=1.0, viewport, anchor=None) -> dict` 按图层深度（`0.0` 固定 HUD、`0.25` 背景、`1.0` 主世界、`1.2` 前景）输出独立 CSS 变换。
+- `sample_camera_track(total_frames, keyframes, *, viewport, layers=(...), start_frame=0, end_frame=None, mode="smooth_zoom", rho=..., shake=None) -> dict` 一次性采样全片或指定区间的摄像机及各视差图层变换表。
+
+## 2D 动效与视觉 Token 纯计算原语
+
+均仅使用标准库，无 I/O：
+
+- `plan_stagger(count, *, start_frame=0, stagger_frames=4, duration_frames=18) -> list[dict]` 生成多元素交错入场的精确起止帧区间表。
+- `eval_stroke_reveal(frame, start_frame, end_frame, path_length, *, easing="ease_out_cubic") -> dict` 计算 SVG 路径描边生长的 `stroke_dasharray` / `stroke_dashoffset`。
+- `eval_mask_reveal(frame, start_frame, end_frame, *, direction="up", easing="ease_out_cubic") -> dict` 计算标题/卡片裁切揭示的 CSS `clip_path`（`inset(...)`）。
+- `check_contrast_ratio(fg_hex, bg_hex) -> dict` 计算 WCAG 2.1 相对亮度对比度及 AA/AAA 达标标记。
+- `resolve_type_scale(width, height, *, base_ratio=0.032, ratios=None) -> dict` 按画幅短边比例换算多档字号（`stat/hero/h1/h2/body/caption`），统一 16:9 与 9:16 视觉比例。
+- `export_theme_css_vars(tokens, *, prefix="theme") -> str` 将结构化语义 Token 字典（支持嵌套分层）校验并序列化为 `:root { --theme-*: ...; }` CSS 块。
+
+## 确定性 HTML/SVG 逐帧渲染、静帧直出与 DOM 硬检
+
+- `render_html_frames(html_source, output_path, *, width, height, fps=30, duration_frames, start_frame=0, end_frame=None, props=None, transparent=False, webgl=False, webgl_backend="auto", block_external_requests=True, allowed_local_roots=(), browser_executable_path=None, crf=18, preset="medium", timeout_seconds=300.0, ffmpeg_bin="ffmpeg") -> pathlib.Path`
+  - 启动无头 Chromium 逐帧调用 `window.seekFrame(frame, fps, props)`（支持 `async`）并管道直喂 FFmpeg；支持区间渲染 `[start_frame, end_frame)`（始终传入全局帧号保持相位一致）、默认开启网络沙箱阻断外网与未授权本地文件访问、支持 `preset` 与 `webgl_backend`（`"auto" | "swiftshader" | "hardware"`）及本机 Chromium 自动发现。
   - `transparent=False` 输出标准 H.264 MP4（`yuv420p`）；`transparent=True` 输出带 Alpha 透明通道的 VP9 WebM（`yuva420p`），可直接传给 `overlay_visual_layer` 叠合到主视频。
   - 缺 `playwright` 抛 `SourceUnavailableError`，超时抛 `BudgetExceededError`。
+- `render_html_still(html_source, output_path, *, frame=0, width=1280, height=720, fps=30, props=None, transparent=False, block_external_requests=True, allowed_local_roots=(), browser_executable_path=None, timeout_seconds=60.0) -> pathlib.Path`
+  - 单帧直出 PNG（原子落盘，不启动 FFmpeg），专供 Layer 1 版式静帧预演与封面导出。
+- `audit_html_frames(html_source, *, frames, width=1280, height=720, fps=30, props=None, safe_zone=None, block_external_requests=True, allowed_local_roots=(), browser_executable_path=None, timeout_seconds=60.0) -> dict`
+  - 在指定关键帧上检查 DOM 溢出（`scrollHeight > clientHeight` / `scrollWidth > clientWidth`）、`[data-safe-zone]` 元素安全区越界与 `document.fonts` 字体加载失败，返回结构化报告。
 
 ## Agent 视觉审片网格图
 
-- `render_contact_sheet(video_path, output_path, *, cols=4, rows=3, thumb_width=320, timestamps=None, annotate=True, timeout_seconds=120.0, ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe") -> dict`
-  - 按均匀时间或指定时间戳抽帧，拼成带 `#序号` 与时间码标注的 PNG 网格图，便于 VLM Agent 一次看图检查排版溢出、黑帧与节奏。缺 Pillow 或 FFmpeg 抛 `SourceUnavailableError`。
+- `render_contact_sheet(video_path, output_path, *, cols=4, rows=3, thumb_width=320, timestamps=None, time_range=None, annotate=True, timeout_seconds=120.0, ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe") -> dict`
+  - 按均匀时间、局部区间 `time_range=(start_sec, end_sec)` 或指定时间戳抽帧，拼成带 `#序号` 与时间码标注的 PNG 网格图，便于 VLM Agent 一次看图检查排版溢出、黑帧与转场节奏。缺 Pillow 或 FFmpeg 抛 `SourceUnavailableError`。
 
 ## 逐帧修订与动画回归
 
@@ -109,4 +133,4 @@ ass_text = generate_styled_ass(pages, preset="karaoke_pop", safe_zone_platform="
 assert tl["total_frames"] == 225 and "PlayResX: 1080" in ass_text
 ```
 
-[查看 motion_kit 实现](../motion_kit.py)
+[查看 motion_kit 实现](../motion_kit/__init__.py)

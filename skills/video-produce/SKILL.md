@@ -61,5 +61,7 @@ description: 使用 libs.motion_kit、libs.media_kit 与 libs.image_kit 以确�
 
 ## 成本与工程纪律
 
+- **逐层叠加与剥离排错法**：构建复杂 2D 程序化镜头时按「① 主体与主运动 → ② 确认版式可读后加摄像机（`eval_camera` / `eval_parallax`）→ ③ 加背景动态 → ④ 加表面质感/颗粒」四层递增；反复修改仍出现溢出或动效失步时，**强制回退到最简层重新验证**，严禁叠床架屋打补丁。
+- **硬性停止门禁（Critic 闭环）**：每轮审片必须先通过 `audit_html_frames()` DOM 硬检（零溢出、零关键元素越出安全区、无字体加载报错），再结合 `render_html_still()` 代表帧与 `render_contact_sheet(..., time_range=...)` 局部网格图列出具体视觉缺陷清单；**差异未清零前禁止进入 1080p 终渲**。单镜头自动精修设置轮次上限，超限挂起交人工确认。
 - 长流程或调用外部生成模型时，配合 `libs.orchestration_kit.StepMemo` / `ArtifactCheckpoints` 缓存中间产物，避免单步返工导致全链路重复计费。
 - 仅报告实际运行并检查过的成片结果；交付时列出：成片路径、采用的视觉路线、Contact Sheet 审片结论、实测画幅/时长/响度，以及任何未覆盖的验证缺口。

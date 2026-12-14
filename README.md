@@ -139,7 +139,9 @@
 | 声明式时间线编译、转场重叠扣除、音效卡点规划 | `libs.motion_kit.compile_timeline`、`libs.motion_kit.plan_sfx_cues` | 串行编译片段与转场偏移，按切点/转场规划防重叠音效打点 | [声明式时间线编译与音效打点](docs/motion.md#声明式时间线编译与音效打点) |
 | 平台安全区、词级动态字幕、逐词高亮 ASS、硬烧录 | `libs.motion_kit.get_safe_zone`、`libs.motion_kit.paginate_word_captions`、`libs.motion_kit.generate_styled_ass`、`libs.motion_kit.burn_subtitles` | 校验抖音/B站等 UI 遮挡区，中英混排词级分页并生成逐词高亮 ASS 字幕 | [平台安全区与词级动效字幕](docs/motion.md#平台安全区与词级动效字幕) |
 | 静图运镜、Ken Burns、xfade 转场拼接、透明层叠合、电影调色 LUT | `libs.motion_kit.render_motion_image_clip`、`libs.motion_kit.concatenate_with_transitions`、`libs.motion_kit.overlay_visual_layer`、`libs.motion_kit.apply_color_grade` | 为静图施加平滑推拉平移，执行音画转场拼接、Alpha 叠合与统一调色 | [电影级视觉合成](docs/motion.md#电影级视觉合成) |
-| HTML 动画转视频、SVG 逐帧渲染、透明动效层 | `libs.motion_kit.render_html_frames` | 用无头浏览器确定性步进 `window.seekFrame` 渲染 MP4 或带透明通道 WebM | [确定性 HTML/SVG 逐帧渲染](docs/motion.md#确定性-htmlsvg-逐帧渲染) |
+| 2D 虚拟摄像机、双曲缩放运镜、包围盒框选、2.5D 视差轨道 | `libs.motion_kit.eval_camera`、`libs.motion_kit.frame_to_fit_box`、`libs.motion_kit.eval_parallax`、`libs.motion_kit.sample_camera_track` | 按帧计算 Van Wijk & Nuij 弧线运镜、包围盒自动构图、多图层视差与全片轨道预采样 | [2D 虚拟摄像机纯计算原语](docs/motion.md#2d-虚拟摄像机纯计算原语) |
+| 交错入场、SVG 描边生长、裁切揭示、WCAG 对比度、响应式字号、主题 CSS 变量 | `libs.motion_kit.plan_stagger`、`libs.motion_kit.eval_stroke_reveal`、`libs.motion_kit.eval_mask_reveal`、`libs.motion_kit.check_contrast_ratio`、`libs.motion_kit.resolve_type_scale`、`libs.motion_kit.export_theme_css_vars` | 纯标准库计算 2D 动效曲线、对比度校验、横竖屏字号比例与 `:root` CSS Token 导出 | [2D 动效与视觉 Token 纯计算原语](docs/motion.md#2d-动效与视觉-token-纯计算原语) |
+| HTML 动画转视频、SVG 逐帧渲染、静帧直出、DOM 溢出硬检、透明动效层 | `libs.motion_kit.render_html_frames`、`libs.motion_kit.render_html_still`、`libs.motion_kit.audit_html_frames` | 用无头浏览器确定性步进 `window.seekFrame` 渲染区间 MP4/WebM、单帧静图或执行 DOM/安全区硬检 | [确定性 HTML/SVG 逐帧渲染、静帧直出与 DOM 硬检](docs/motion.md#确定性-htmlsvg-逐帧渲染静帧直出与-dom-硬检) |
 | 局部修订、逐帧回归、动画静止检测 | `libs.motion_kit.check_frame_revision` | 按对齐的帧指纹核对锁定镜头、指定修订与应有动效 | [逐帧修订与动画回归](docs/motion.md#逐帧修订与动画回归) |
 | 视频审片网格图、Contact Sheet、VLM 抽帧质检 | `libs.motion_kit.render_contact_sheet` | 按时间点抽帧并拼成带时间码标注的网格图供 VLM Agent 全局审片 | [Agent 视觉审片网格图](docs/motion.md#agent-视觉审片网格图) |
 

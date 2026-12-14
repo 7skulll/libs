@@ -1819,12 +1819,13 @@ def render_contact_sheet(
     rows: int = 3,
     thumb_width: int = 320,
     timestamps: Sequence[float] | None = None,
+    time_range: tuple[float, float] | None = None,
     annotate: bool = True,
     timeout_seconds: float = 120.0,
     ffmpeg_bin: str = "ffmpeg",
     ffprobe_bin: str = "ffprobe",
 ) -> dict[str, Any]:
-    """将视频按指定时间点或均匀采样抽帧，拼成带时间码标注的网格图供 VLM Agent 审片（原子落盘）。
+    """将视频按指定时间点、局部区间 ``time_range=(start_sec, end_sec)`` 或全片均匀采样抽帧，拼成带时间码标注的网格图供 VLM Agent 审片（原子落盘）。
 
     依赖系统 ``ffmpeg`` / ``ffprobe`` 与可选包 ``Pillow``。
     """
@@ -1849,6 +1850,20 @@ def render_contact_sheet(
         sample_ts = [max(0.0, min(dur - 0.01, float(t))) for t in timestamps[:max_cells]]
         if not sample_ts:
             raise InputInvalidError("timestamps must be non-empty when provided")
+    elif time_range is not None:
+        if len(time_range) != 2:
+            raise InputInvalidError("time_range must be a (start_sec, end_sec) tuple")
+        t0, t1 = float(time_range[0]), float(time_range[1])
+        if t0 < 0.0 or t1 <= t0:
+            raise InputInvalidError("time_range must satisfy 0 <= start_sec < end_sec")
+        lo = min(t0, max(0.0, dur - 0.01))
+        hi = min(t1, max(lo, dur - 0.01))
+        count = max_cells
+        if count == 1 or hi <= lo:
+            sample_ts = [round(lo, 3)]
+        else:
+            step = (hi - lo) / (count - 1)
+            sample_ts = [round(lo + step * i, 3) for i in range(count)]
     else:
         count = max_cells
         if count == 1:
