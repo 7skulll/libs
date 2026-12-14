@@ -1,6 +1,6 @@
 # 测试验证与回归领域说明
 
-公开入口位于 `libs.verify_kit`。用于将不同测试框架产出的 JUnit XML 报告归一为标准用例结构，并按精确用例键与基线对比，明确区分新增失败、恢复、新增跳过、未运行与不可比用例。环境准备见 [引入与运行](../README.md#引入与运行)，其他能力见 [任务索引](../README.md#按任务查找)。
+公开入口位于 `libs.verify_kit`。支持 JUnit 测试报告归一和基线对比，也支持发布产物的成员校验与跨版本差分。环境准备见 [引入与运行](../README.md#引入与运行)，其他能力见 [任务索引](../README.md#按任务查找)。
 
 ## JUnit 报告解析与回归差分
 
@@ -12,10 +12,36 @@
 
 相关入口为 `parse_junit_cases`、`diff_test_runs`。
 
+## 发布产物清单
+
+从实际构建的 wheel、JAR 或其他交付物取得完整文件清单，再传入 `ArtifactMember` 序列。`path` 是使用 `/` 分隔的相对文件路径，不含空段、`.` 或 `..` 段。采集时跳过目录条目并保留重复文件名。可选 `sha256` 为文件内容的 64 位十六进制 SHA-256，大小写等价，缺失可省略或传 `None`。
+
+- `check_artifact_manifest(members, *, required=(), allowed=None, excluded=()) -> dict` 检查单份清单。规则按大小写匹配整个路径，使用 `*`、`?` 和字符组，通配符可匹配 `/`，也可以匹配点文件。每条 `required` 需匹配至少一个未被禁止的成员，同时隐式允许这些成员。`allowed=None` 接受其他成员，`allowed=()` 只接受必需成员。`excluded` 优先，禁止项可同时导致必需规则未满足。返回未满足的规则 `missing`、额外路径 `unexpected`、禁止路径 `forbidden`，以及 `diagnostics["duplicate_paths"]`。
+- `diff_artifact_manifests(previous, current) -> dict` 按精确路径比较两份完整清单。`added`、`removed` 和 `changed` 返回路径。共同路径任一侧缺哈希时归入 `incomparable`，理由为 `missing_sha256`。任一侧有重复的路径也归入 `incomparable`，并注明 `duplicate_path_in_previous` 或 `duplicate_path_in_current`。
+
+结果按路径或模式排序。空清单可用于校验必需规则，也可表示没有文件的版本。路径、规则或哈希格式无效时抛 `InputInvalidError`。两个接口仅依赖标准库和 `libs.core`，无 I/O，不修改输入。按同一平台和构建配置比较清单，安装与运行验证由调用方执行。
+
+```python
+from libs.verify_kit import check_artifact_manifest, diff_artifact_manifests
+
+previous = [{"path": "demo/templates/base.html", "sha256": "a" * 64}]
+current = [
+    {"path": "demo/templates/base.html", "sha256": "b" * 64},
+    {"path": "demo/debug.log"},
+]
+report = check_artifact_manifest(
+    current, required=["demo/templates/*.html"], allowed=(), excluded=["*.log"],
+)
+assert report["missing"] == []
+assert report["forbidden"] == ["demo/debug.log"]
+assert diff_artifact_manifests(previous, current)["changed"] == ["demo/templates/base.html"]
+```
+
 ## 公开接口
 
 - `parse_junit_cases(xml_bytes, *, producer="generic", run_scope=None, max_bytes=MAX_JUNIT_BYTES) -> dict` — 安全解析 JUnit XML，返回标准化用例列表、汇总计数与重复键/空报告诊断
 - `diff_test_runs(baseline, current, *, expected_scope=None) -> dict` — 对比基线与当前测试运行，输出 `new_failures`、`recovered`、`persistent_failures`、`newly_skipped`、`not_run`、`incomparable`、`new_passes` 与 `summary`
+- `ArtifactMember`、`check_artifact_manifest`、`diff_artifact_manifests` — [发布产物成员校验与差分](#发布产物清单)
 
 ## 组合示例
 

@@ -16,6 +16,7 @@ from libs.motion_kit import (
     animate_number,
     apply_color_grade,
     burn_subtitles,
+    check_frame_revision,
     check_safe_zone_overlap,
     compile_timeline,
     concatenate_with_transitions,
@@ -38,6 +39,51 @@ from libs.motion_kit import (
 )
 
 HAS_FFMPEG = shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None
+
+
+def test_check_frame_revision_flags_leaks_unchanged_edits_and_static_motion() -> None:
+    spec = {
+        "width": 320, "height": 180, "pixel_format": "rgb24",
+        "frame_period": "1/30", "hash_algorithm": "sha256",
+    }
+    result = check_frame_revision(
+        {"spec": spec, "hashes": ["a", "a", "b", "b", "c", "c", "d", "d"]},
+        {"spec": {**spec, "frame_period": "2/60"}, "hashes": ["a", "x", "b", "b", "c", "x", "d", "d"]},
+        locked_ranges=[(1, 2), (0, 2)], required_change_ranges=[(4, 6), (2, 4)],
+        motion_ranges=[(6, 8), (4, 6)],
+    )
+    assert result == {
+        "outside_changes": [1], "unchanged_edits": [(2, 4)], "static_motion_ranges": [(6, 8)],
+        "missing": {"baseline": [], "current": []}, "incomparable": [],
+    }
+
+
+def test_check_frame_revision_distinguishes_missing_frames_and_incompatible_specs() -> None:
+    spec = {
+        "width": 320, "height": 180, "pixel_format": "rgb24",
+        "frame_period": "1/30", "hash_algorithm": "sha256",
+    }
+    baseline = {"spec": spec, "hashes": ["a", "b", None, "c", "c", "d"]}
+    current = {"spec": spec, "hashes": ["a", "a", None, "c"]}
+    ranges = {"required_change_ranges": [(2, 4)], "motion_ranges": [(2, 4), (4, 6)]}
+    result = check_frame_revision(baseline, current, **ranges)
+    assert result["missing"] == {"baseline": [2], "current": [2, 4, 5]}
+    assert result["unchanged_edits"] == result["static_motion_ranges"] == []
+
+    result = check_frame_revision(
+        baseline, {**current, "spec": {**spec, "width": 640, "pixel_format": "rgba"}},
+        locked_ranges=[(0, 2)], motion_ranges=[(0, 2)],
+    )
+    assert result["incomparable"] == ["pixel_format", "width"]
+    assert result["outside_changes"] == result["static_motion_ranges"] == []
+    assert result["missing"]["current"] == [2, 4, 5]
+
+    with pytest.raises(InputInvalidError, match="motion_ranges"):
+        check_frame_revision(baseline, current, motion_ranges=[(0, 1)])
+    with pytest.raises(InputInvalidError, match="locked_ranges"):
+        check_frame_revision(baseline, current, locked_ranges=[(0, 7)])
+    with pytest.raises(InputInvalidError, match="frame_period"):
+        check_frame_revision(baseline, {**current, "spec": {**spec, "frame_period": "1/0"}})
 
 
 # ---------------------------------------------------------------------------

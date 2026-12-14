@@ -1,6 +1,6 @@
 # 动效与程序化视频领域说明
 
-公开入口位于 `libs.motion_kit`。用于确定性帧动画数学、声明式转场时间线编译、平台安全区与中英混排词级动效字幕、电影级 FFmpeg 合成、无头 HTML/SVG 逐帧渲染以及 Agent 视觉审片网格图。
+公开入口位于 `libs.motion_kit`。用于确定性帧动画数学、声明式转场时间线编译、平台安全区与中英混排词级动效字幕、电影级 FFmpeg 合成、无头 HTML/SVG 逐帧渲染、修订回归与视觉审片。
 
 帧数学、时间线编译、音效打点规划、安全区计算与 ASS 字幕生成均**仅使用标准库，无 I/O**；视频合成依赖系统 `ffmpeg` / `ffprobe`；`render_contact_sheet` 使用可选依赖 `Pillow`（`[image]`）；`render_html_frames` 使用可选依赖 `playwright`（`[motion]`）。环境准备见 [引入与运行](../README.md#引入与运行)，其他能力见 [任务索引](../README.md#按任务查找)。
 
@@ -46,6 +46,32 @@
 
 - `render_contact_sheet(video_path, output_path, *, cols=4, rows=3, thumb_width=320, timestamps=None, annotate=True, timeout_seconds=120.0, ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe") -> dict`
   - 按均匀时间或指定时间戳抽帧，拼成带 `#序号` 与时间码标注的 PNG 网格图，便于 VLM Agent 一次看图检查排版溢出、黑帧与节奏。缺 Pillow 或 FFmpeg 抛 `SourceUnavailableError`。
+
+## 逐帧修订与动画回归
+
+`check_frame_revision(baseline, current, *, locked_ranges=(), required_change_ranges=(), motion_ranges=()) -> dict` 接收两份 `FrameFingerprints`。`spec` 为 `FrameFingerprintSpec`，包含像素宽高 `width` / `height`、`pixel_format`、每帧间隔 `frame_period`（以秒为单位的分数字符串，例如 `"1/30"`）和 `hash_algorithm`。`hashes` 按显示顺序提供精确匹配的指纹字符串。采集时使用相同的时间线起点、像素格式和算法，缺帧用 `None` 占位。严格回归优先使用编码前或无损帧，有损编码可能改变未修订帧的像素。
+
+- 区间按零起点 `[start, end)` 表示，分别检查，输出按帧号或区间排序并去重。`outside_changes` 给出锁定区间内变化的帧号。`unchanged_edits` 给出前后都齐全且整段相同的必改区间。`static_motion_ranges` 给出新版至少两帧、帧均齐全且整段相同的动效区间。
+- `missing` 分别列出 `baseline` 与 `current` 的缺帧帧号，包括较短一侧的尾部缺帧。`incomparable` 列出不一致的规格字段，存在规格差异时只返回规格和缺帧诊断。调用方可以把不可比或缺帧视为需要补证的结果。
+- 区间上限为两版中较长的指纹序列长度。两版都缺预计存在的尾帧时，用 `None` 补到预计长度。两份空序列可在没有区间时比较。非法输入或越界区间抛 `InputInvalidError`。接口仅依赖标准库和 `libs.core`，无 I/O，不修改输入。指纹变化反映像素数据变化，视觉效果仍可通过审片确认。
+
+```python
+from libs.motion_kit import check_frame_revision
+
+spec = {
+    "width": 640, "height": 360, "pixel_format": "rgb24",
+    "frame_period": "1/30", "hash_algorithm": "sha256",
+}
+report = check_frame_revision(
+    {"spec": spec, "hashes": ["a", "a", "b", "b"]},
+    {"spec": spec, "hashes": ["a", "a", "c", "d"]},
+    locked_ranges=[(0, 2)], required_change_ranges=[(2, 4)], motion_ranges=[(2, 4)],
+)
+assert report == {
+    "outside_changes": [], "unchanged_edits": [], "static_motion_ranges": [],
+    "missing": {"baseline": [], "current": []}, "incomparable": [],
+}
+```
 
 ## 组合示例
 

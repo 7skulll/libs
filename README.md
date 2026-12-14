@@ -100,6 +100,7 @@
 | 任务词 | 公开入口 | 适用场景 | 领域说明 |
 |---|---|---|---|
 | JUnit XML、pytest/Surefire 报告、测试回归差分、漏跑检测 | `libs.verify_kit.parse_junit_cases`、`libs.verify_kit.diff_test_runs` | 归一多框架测试报告，按精确用例键识别新增失败、恢复与未运行用例 | [测试报告解析与回归差分](docs/verify.md#junit-报告解析与回归差分) |
+| wheel / JAR 发布包成员校验、产物清单、跨版本文件差分 | `libs.verify_kit.check_artifact_manifest`、`libs.verify_kit.diff_artifact_manifests` | 根据交付规则检查遗漏、额外或禁止文件，并按路径和 SHA-256 比较版本 | [发布产物清单](docs/verify.md#发布产物清单) |
 | A/B 评测配对、样本覆盖审计、配对 Bootstrap 置信区间 | `libs.eval_kit.align_eval_cases`、`libs.eval_kit.paired_delta_interval` | 严格按用例 ID 与评测协议对齐 A/B 结果，计算固定种子配对差分与置信区间 | [配对对齐与置信区间](docs/eval.md#配对对齐与置信区间) |
 | 二元通过率 Wilson/Newcombe 区间、防篡改预登记、严格漂移回放 Cassette、RAG IR 指标 | `libs.eval_kit.compare_binary_arms`、`libs.eval_kit.freeze_protocol`、`libs.eval_kit.ReplayCassette`、`libs.eval_kit.compute_ir_metrics` | 计算两臂二元通过率区间、冻结校验预登记协议、严格检测回放漂移并统计 P/R/MRR/NDCG@K 与拒答率 | [公开接口](docs/eval.md#公开接口) |
 
@@ -139,6 +140,7 @@
 | 平台安全区、词级动态字幕、逐词高亮 ASS、硬烧录 | `libs.motion_kit.get_safe_zone`、`libs.motion_kit.paginate_word_captions`、`libs.motion_kit.generate_styled_ass`、`libs.motion_kit.burn_subtitles` | 校验抖音/B站等 UI 遮挡区，中英混排词级分页并生成逐词高亮 ASS 字幕 | [平台安全区与词级动效字幕](docs/motion.md#平台安全区与词级动效字幕) |
 | 静图运镜、Ken Burns、xfade 转场拼接、透明层叠合、电影调色 LUT | `libs.motion_kit.render_motion_image_clip`、`libs.motion_kit.concatenate_with_transitions`、`libs.motion_kit.overlay_visual_layer`、`libs.motion_kit.apply_color_grade` | 为静图施加平滑推拉平移，执行音画转场拼接、Alpha 叠合与统一调色 | [电影级视觉合成](docs/motion.md#电影级视觉合成) |
 | HTML 动画转视频、SVG 逐帧渲染、透明动效层 | `libs.motion_kit.render_html_frames` | 用无头浏览器确定性步进 `window.seekFrame` 渲染 MP4 或带透明通道 WebM | [确定性 HTML/SVG 逐帧渲染](docs/motion.md#确定性-htmlsvg-逐帧渲染) |
+| 局部修订、逐帧回归、动画静止检测 | `libs.motion_kit.check_frame_revision` | 按对齐的帧指纹核对锁定镜头、指定修订与应有动效 | [逐帧修订与动画回归](docs/motion.md#逐帧修订与动画回归) |
 | 视频审片网格图、Contact Sheet、VLM 抽帧质检 | `libs.motion_kit.render_contact_sheet` | 按时间点抽帧并拼成带时间码标注的网格图供 VLM Agent 全局审片 | [Agent 视觉审片网格图](docs/motion.md#agent-视觉审片网格图) |
 
 ### 图像、文档与文字制作

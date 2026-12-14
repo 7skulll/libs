@@ -13,10 +13,13 @@
    ``overlay_visual_layer``（透明通道/画中画叠合）、``apply_color_grade``（LUT 与统一调色）
 5. 确定性 HTML/SVG 逐帧渲染：``render_html_frames``（可选 ``playwright`` + 系统 ``ffmpeg``）
 6. Agent 视觉自检网格图：``render_contact_sheet``（系统 ``ffmpeg`` + 可选 ``Pillow``）
+7. 局部修订与动效回归：``check_frame_revision``（纯标准库，无 I/O）
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from fractions import Fraction
+from itertools import zip_longest
 import json
 import math
 import os
@@ -25,7 +28,7 @@ import re
 import shutil
 import subprocess
 import tempfile
-from typing import Any
+from typing import Any, TypedDict
 
 from libs.core.errors import (
     BudgetExceededError,
@@ -1913,4 +1916,147 @@ def render_contact_sheet(
         "count": len(thumbs),
         "timestamps": sample_ts,
         "size": (sheet_w, sheet_h),
+    }
+
+
+class FrameFingerprintSpec(TypedDict):
+    """等间隔帧的尺寸、像素格式、帧间隔（秒）和指纹算法。"""
+
+    width: int
+    height: int
+    pixel_format: str
+    frame_period: str
+    hash_algorithm: str
+
+
+class FrameFingerprints(TypedDict):
+    """从同一时间线起点按显示顺序编号的帧指纹，缺失帧用 ``None`` 占位。"""
+
+    spec: FrameFingerprintSpec
+    hashes: Sequence[str | None]
+
+
+def _frame_fingerprints(
+    frames: FrameFingerprints, label: str,
+) -> tuple[FrameFingerprintSpec, Sequence[str | None]]:
+    if not isinstance(frames, Mapping) or not isinstance(frames.get("spec"), Mapping):
+        raise InputInvalidError(f"{label}.spec must be a frame specification mapping")
+    spec = frames["spec"]
+    width, height = spec.get("width"), spec.get("height")
+    if type(width) is not int or type(height) is not int or min(width, height) < 1:
+        raise InputInvalidError(f"{label}.spec width and height must be positive integers")
+    pixel_format = spec.get("pixel_format")
+    algorithm = spec.get("hash_algorithm")
+    if not isinstance(pixel_format, str) or not pixel_format.strip():
+        raise InputInvalidError(f"{label}.spec.pixel_format must be a non-empty string")
+    if not isinstance(algorithm, str) or not algorithm.strip():
+        raise InputInvalidError(f"{label}.spec.hash_algorithm must be a non-empty string")
+    period = spec.get("frame_period")
+    if not isinstance(period, str) or re.fullmatch(r"[0-9]+/[0-9]+", period) is None:
+        raise InputInvalidError(f"{label}.spec.frame_period must be a positive fraction in seconds")
+    try:
+        frame_period = Fraction(period)
+    except (ValueError, ZeroDivisionError) as exc:
+        raise InputInvalidError(f"{label}.spec.frame_period is invalid") from exc
+    if frame_period <= 0:
+        raise InputInvalidError(f"{label}.spec.frame_period must be positive")
+
+    hashes = frames.get("hashes")
+    if not isinstance(hashes, Sequence) or isinstance(hashes, (str, bytes, bytearray)):
+        raise InputInvalidError(f"{label}.hashes must be a sequence of strings or None")
+    for index, digest in enumerate(hashes):
+        if digest is not None and (not isinstance(digest, str) or not digest.strip()):
+            raise InputInvalidError(f"{label}.hashes[{index}] must be a non-empty string or None")
+    return (
+        {
+            "width": width,
+            "height": height,
+            "pixel_format": pixel_format,
+            "frame_period": str(frame_period),
+            "hash_algorithm": algorithm,
+        },
+        hashes,
+    )
+
+
+def _frame_ranges(
+    intervals: Sequence[Sequence[int]], label: str, frame_count: int, *, minimum: int = 1,
+) -> list[tuple[int, int]]:
+    if not isinstance(intervals, Sequence) or isinstance(intervals, (str, bytes, bytearray)):
+        raise InputInvalidError(f"{label} must be a sequence of frame ranges")
+    ranges = set()
+    for index, interval in enumerate(intervals):
+        if (
+            not isinstance(interval, Sequence)
+            or isinstance(interval, (str, bytes, bytearray))
+            or len(interval) != 2
+            or any(type(endpoint) is not int for endpoint in interval)
+        ):
+            raise InputInvalidError(f"{label}[{index}] must contain two integer frame indices")
+        start, end = interval
+        if not (0 <= start and start + minimum <= end <= frame_count):
+            raise InputInvalidError(
+                f"{label}[{index}] must span at least {minimum} frames within [0, {frame_count})"
+            )
+        ranges.add((start, end))
+    return sorted(ranges)
+
+
+def check_frame_revision(
+    baseline: FrameFingerprints,
+    current: FrameFingerprints,
+    *,
+    locked_ranges: Sequence[Sequence[int]] = (),
+    required_change_ranges: Sequence[Sequence[int]] = (),
+    motion_ranges: Sequence[Sequence[int]] = (),
+) -> dict[str, Any]:
+    """按显示顺序比对已对齐的等间隔帧指纹，区间均为零起点半开区间。
+
+    返回锁定区间变化帧 ``outside_changes``、整段相同的修订区间 ``unchanged_edits``、
+    新版整段无变化的 ``static_motion_ranges``、两侧 ``missing`` 帧号与规格差异 ``incomparable``。
+    缺帧不计作相同或变化。规格不一致时仅报告规格差异和缺帧。非法输入抛出
+    ``InputInvalidError``。只比较已有指纹，无 I/O，不修改输入。
+    """
+    base_spec, base_hashes = _frame_fingerprints(baseline, "baseline")
+    curr_spec, curr_hashes = _frame_fingerprints(current, "current")
+    frame_count = max(len(base_hashes), len(curr_hashes))
+    locked = _frame_ranges(locked_ranges, "locked_ranges", frame_count)
+    edits = _frame_ranges(required_change_ranges, "required_change_ranges", frame_count)
+    motion = _frame_ranges(motion_ranges, "motion_ranges", frame_count, minimum=2)
+    missing_base: list[int] = []
+    missing_curr: list[int] = []
+    changed: set[int] = set()
+    comparable = base_spec == curr_spec
+    for index, (before, after) in enumerate(zip_longest(base_hashes, curr_hashes)):
+        if before is None:
+            missing_base.append(index)
+        if after is None:
+            missing_curr.append(index)
+        if comparable and before is not None and after is not None and before != after:
+            changed.add(index)
+
+    outside_changes = []
+    unchanged_edits = []
+    static_motion = []
+    if comparable:
+        outside_changes = sorted(
+            {index for start, end in locked for index in range(start, end) if index in changed}
+        )
+        unverified_or_changed = changed.union(missing_base, missing_curr)
+        unchanged_edits = [
+            (start, end) for start, end in edits
+            if unverified_or_changed.isdisjoint(range(start, end))
+        ]
+        static_motion = [
+            (start, end) for start, end in motion
+            if end <= len(curr_hashes) and curr_hashes[start] is not None and all(
+                curr_hashes[start] == digest for digest in curr_hashes[start:end]
+            )
+        ]
+    return {
+        "outside_changes": outside_changes,
+        "unchanged_edits": unchanged_edits,
+        "static_motion_ranges": static_motion,
+        "missing": {"baseline": missing_base, "current": missing_curr},
+        "incomparable": sorted(field for field in base_spec if base_spec[field] != curr_spec[field]),
     }

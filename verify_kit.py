@@ -1,19 +1,147 @@
-"""libs/verify_kit.py — 测试报告归一与回归差分原语（仅依赖标准库与 libs.core）。
+"""libs/verify_kit.py — 测试报告回归与发布产物验证（仅依赖标准库与 libs.core）。
 
 提供：
 1. ``parse_junit_cases``：安全解析 pytest / Maven Surefire 等 JUnit XML 报告为标准用例记录；
-2. ``diff_test_runs``：对比基线与当前测试运行，明确区分新增失败、恢复、持续失败、新增跳过、未运行与不可比用例。
+2. ``diff_test_runs``：对比基线与当前测试运行，明确区分新增失败、恢复、持续失败、新增跳过、未运行与不可比用例；
+3. ``check_artifact_manifest`` / ``diff_artifact_manifests``：校验发布包成员契约并对比成员变化。
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
+from fnmatch import fnmatchcase
+import re
 import xml.etree.ElementTree as ET
-from typing import Any, Sequence
+from typing import Any, Sequence, TypedDict
 
 from libs.core.errors import BudgetExceededError, InputInvalidError
 
 MAX_JUNIT_BYTES = 10 * 1024 * 1024  # 10 MiB
 TEST_OUTCOMES = frozenset({"passed", "failed", "error", "skipped"})
 _FAILING_OUTCOMES = frozenset({"failed", "error"})
+
+
+class _ArtifactPath(TypedDict):
+    path: str
+
+
+class ArtifactMember(_ArtifactPath, total=False):
+    """发布产物中的文件成员，``path`` 必填，``sha256`` 可省略。"""
+
+    sha256: str | None
+
+
+def _validate_artifact_path(value: object, label: str) -> str:
+    if (
+        not isinstance(value, str)
+        or any(char in value for char in ("\\", "\x00"))
+        or re.match(r"^[a-zA-Z]:", value)
+        or any(part in ("", ".", "..") for part in value.split("/"))
+    ):
+        raise InputInvalidError(f"{label} must be a canonical relative POSIX path or pattern")
+    return value
+
+
+def _artifact_patterns(patterns: Sequence[str], label: str) -> list[str]:
+    if not isinstance(patterns, Sequence) or isinstance(patterns, (str, bytes, bytearray)):
+        raise InputInvalidError(f"{label} must be a sequence of path patterns")
+    return sorted({_validate_artifact_path(pattern, label) for pattern in patterns})
+
+
+def _index_artifact_members(
+    members: Sequence[ArtifactMember], label: str,
+) -> tuple[dict[str, str | None], set[str]]:
+    if not isinstance(members, Sequence) or isinstance(members, (str, bytes, bytearray)):
+        raise InputInvalidError(f"{label} must be a sequence of artifact members")
+    indexed: dict[str, str | None] = {}
+    duplicates: set[str] = set()
+    for index, member in enumerate(members):
+        field = f"{label}[{index}]"
+        if not isinstance(member, Mapping):
+            raise InputInvalidError(f"{field} must be an artifact member mapping")
+        path = _validate_artifact_path(member.get("path"), f"{field}.path")
+        digest = member.get("sha256")
+        if digest is not None and (
+            not isinstance(digest, str) or re.fullmatch(r"[0-9a-fA-F]{64}", digest) is None
+        ):
+            raise InputInvalidError(f"{field}.sha256 must be a 64-digit hexadecimal string or None")
+        if path in indexed:
+            duplicates.add(path)
+        indexed[path] = digest.lower() if digest is not None else None
+    return indexed, duplicates
+
+
+def check_artifact_manifest(
+    members: Sequence[ArtifactMember],
+    *,
+    required: Sequence[str] = (),
+    allowed: Sequence[str] | None = None,
+    excluded: Sequence[str] = (),
+) -> dict[str, Any]:
+    """校验发布产物的文件路径契约。模式按大小写匹配整个相对路径，``*`` 可跨目录。
+
+    每条 ``required`` 至少匹配一个未被禁止的成员，并隐式允许该成员。``allowed=None``
+    允许额外成员，空序列只允许必需成员。``excluded`` 优先于允许和必需规则。
+    返回排序后的 ``missing``（模式）、``unexpected`` 和 ``forbidden``（路径），以及
+    ``diagnostics.duplicate_paths``。非法成员或规则抛出 ``InputInvalidError``。无 I/O。
+    """
+    paths, duplicates = _index_artifact_members(members, "members")
+    required_patterns = _artifact_patterns(required, "required")
+    allowed_patterns = None if allowed is None else _artifact_patterns(allowed, "allowed")
+    excluded_patterns = _artifact_patterns(excluded, "excluded")
+    forbidden: list[str] = []
+    unexpected: list[str] = []
+    matched_required: set[str] = set()
+    for path in sorted(paths):
+        if any(fnmatchcase(path, pattern) for pattern in excluded_patterns):
+            forbidden.append(path)
+            continue
+        matching = {pattern for pattern in required_patterns if fnmatchcase(path, pattern)}
+        matched_required.update(matching)
+        if not matching and allowed_patterns is not None and not any(
+            fnmatchcase(path, pattern) for pattern in allowed_patterns
+        ):
+            unexpected.append(path)
+    return {
+        "missing": sorted(set(required_patterns) - matched_required),
+        "unexpected": unexpected,
+        "forbidden": forbidden,
+        "diagnostics": {"duplicate_paths": sorted(duplicates)},
+    }
+
+
+def diff_artifact_manifests(
+    previous: Sequence[ArtifactMember], current: Sequence[ArtifactMember],
+) -> dict[str, Any]:
+    """按精确路径对比两份完整的发布产物成员清单，不读文件。
+
+    ``added``、``removed`` 和 ``changed`` 返回排序后的路径。共同路径缺 SHA-256，
+    或任一侧的路径重复时，按路径列入 ``incomparable`` 并附带原因。新增和删除无需哈希。
+    非法成员抛出 ``InputInvalidError``。
+    """
+    old, old_duplicates = _index_artifact_members(previous, "previous")
+    new, new_duplicates = _index_artifact_members(current, "current")
+    duplicates = old_duplicates | new_duplicates
+    incomparable: list[dict[str, Any]] = []
+    changed: list[str] = []
+    for path in sorted((old.keys() & new.keys()) | duplicates):
+        reasons = []
+        if path in duplicates:
+            if path in old_duplicates:
+                reasons.append("duplicate_path_in_previous")
+            if path in new_duplicates:
+                reasons.append("duplicate_path_in_current")
+        elif old[path] is None or new[path] is None:
+            reasons.append("missing_sha256")
+        elif old[path] != new[path]:
+            changed.append(path)
+        if reasons:
+            incomparable.append({"path": path, "reasons": reasons})
+    return {
+        "added": sorted(new.keys() - old.keys() - duplicates),
+        "removed": sorted(old.keys() - new.keys() - duplicates),
+        "changed": changed,
+        "incomparable": incomparable,
+    }
 
 
 def _local_tag(tag: str) -> str:
@@ -335,4 +463,7 @@ __all__ = [
     "TEST_OUTCOMES",
     "parse_junit_cases",
     "diff_test_runs",
+    "ArtifactMember",
+    "check_artifact_manifest",
+    "diff_artifact_manifests",
 ]

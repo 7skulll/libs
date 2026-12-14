@@ -4,10 +4,57 @@ from __future__ import annotations
 import unittest
 
 from libs.core.errors import BudgetExceededError, InputInvalidError
-from libs.verify_kit import diff_test_runs, parse_junit_cases
+from libs.verify_kit import (
+    check_artifact_manifest, diff_artifact_manifests, diff_test_runs, parse_junit_cases,
+)
 
 
 class VerifyKitTests(unittest.TestCase):
+    def test_artifact_contract_reports_missing_forbidden_unexpected_and_duplicates(self) -> None:
+        paths = ["pkg/template.html", "pkg/private/secret.html", "pkg/debug.log", "pkg/debug.log"]
+        members = [{"path": path} for path in reversed(paths)]
+        result = check_artifact_manifest(
+            members,
+            required=["pkg/*.html", "pkg/private/*.html", "pkg/README"],
+            allowed=(),
+            excluded=["pkg/private/*"],
+        )
+        self.assertEqual(result, {
+            "missing": ["pkg/README", "pkg/private/*.html"],
+            "unexpected": ["pkg/debug.log"],
+            "forbidden": ["pkg/private/secret.html"],
+            "diagnostics": {"duplicate_paths": ["pkg/debug.log"]},
+        })
+        self.assertEqual(check_artifact_manifest(members)["unexpected"], [])
+        self.assertEqual(check_artifact_manifest(members, allowed=["pkg/*"])["unexpected"], [])
+        self.assertEqual(check_artifact_manifest([], required=["pkg/*"])["missing"], ["pkg/*"])
+
+    def test_artifact_diff_keeps_unknown_contents_and_duplicates_separate(self) -> None:
+        previous = [
+            {"path": "same", "sha256": "A" * 64}, {"path": "changed", "sha256": "b" * 64},
+            {"path": "unknown"}, {"path": "removed"}, {"path": "duplicate"}, {"path": "duplicate"},
+        ]
+        current = [
+            {"path": "same", "sha256": "a" * 64}, {"path": "changed", "sha256": "c" * 64},
+            {"path": "unknown", "sha256": "d" * 64}, {"path": "added"},
+        ]
+        self.assertEqual(diff_artifact_manifests(previous, current), {
+            "added": ["added"], "removed": ["removed"], "changed": ["changed"],
+            "incomparable": [
+                {"path": "duplicate", "reasons": ["duplicate_path_in_previous"]},
+                {"path": "unknown", "reasons": ["missing_sha256"]},
+            ],
+        })
+
+    def test_artifact_manifest_rejects_invalid_paths_and_hashes(self) -> None:
+        for path in ("", "/file", "a//file", "a/../file", "a/./file", "a\\file", "C:file", "dir/"):
+            with self.subTest(path=path), self.assertRaises(InputInvalidError):
+                check_artifact_manifest([{"path": path}])
+        with self.assertRaises(InputInvalidError):
+            check_artifact_manifest([], excluded="*.log")
+        with self.assertRaises(InputInvalidError):
+            diff_artifact_manifests([], [{"path": "p", "sha256": "z" * 64}])
+
     def test_parse_pytest_and_surefire_junit_reports(self) -> None:
         pytest_xml = b"""<?xml version="1.0" encoding="utf-8"?>
         <testsuites>
