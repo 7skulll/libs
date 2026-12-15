@@ -6,6 +6,7 @@ import unittest
 from libs.core.errors import BudgetExceededError, InputInvalidError
 from libs.verify_kit import (
     check_artifact_manifest, diff_artifact_manifests, diff_test_runs, parse_junit_cases,
+    summarize_test_attempts,
 )
 
 
@@ -133,6 +134,103 @@ class VerifyKitTests(unittest.TestCase):
         self.assertEqual([c["case_key"] for c in diff["incomparable"]], ["a::dup_case"])
         self.assertEqual([c["case_key"] for c in diff["new_passes"]], ["a::brand_new_pass"])
         self.assertTrue(diff["summary"]["has_regression"])
+
+
+class SummarizeTestAttemptsTests(unittest.TestCase):
+    ATTEMPTS = [
+        {"case_key": "a::flaky", "run_id": "ci-1", "attempt": 1, "outcome": "failed", "message": "timeout"},
+        {"case_key": "a::flaky", "run_id": "ci-1", "attempt": 2, "outcome": "passed"},
+        {"case_key": "a::clean", "run_id": "ci-1", "attempt": 1, "outcome": "passed"},
+        {"case_key": "a::broken", "run_id": "ci-1", "attempt": 1, "outcome": "error"},
+        {"case_key": "a::broken", "run_id": "ci-1", "attempt": 2, "outcome": "failed"},
+        {"case_key": "a::skipped", "run_id": "ci-1", "attempt": 1, "outcome": "skipped"},
+    ]
+
+    def test_classifies_clean_retry_failed_and_skipped_with_evidence(self) -> None:
+        result = summarize_test_attempts(self.ATTEMPTS)
+        self.assertEqual([c["case_key"] for c in result["clean_pass"]], ["a::clean"])
+        self.assertEqual([c["case_key"] for c in result["passed_on_retry"]], ["a::flaky"])
+        self.assertEqual([c["case_key"] for c in result["failed"]], ["a::broken"])
+        self.assertEqual([c["case_key"] for c in result["skipped"]], ["a::skipped"])
+        self.assertEqual(result["incomplete"], [])
+
+        retry = result["passed_on_retry"][0]
+        self.assertEqual(retry["first_failure"], {
+            "run_id": "ci-1", "shard_id": "", "attempt": 1, "outcome": "failed", "message": "timeout",
+        })
+        self.assertEqual(retry["terminals"], [{
+            "run_id": "ci-1", "shard_id": "", "attempt": 2, "outcome": "passed", "message": None,
+        }])
+        self.assertEqual(retry["attempt_count"], 2)
+        self.assertEqual(retry["observed_runs"], 1)
+        self.assertIsNone(result["clean_pass"][0]["first_failure"])
+        self.assertEqual(result["summary"], {
+            "case_count": 4, "clean_pass_count": 1, "passed_on_retry_count": 1,
+            "failed_count": 1, "skipped_count": 1, "incomplete_count": 0,
+            "has_failure": True, "has_incomplete": False,
+        })
+
+    def test_result_is_independent_of_record_order(self) -> None:
+        forward = summarize_test_attempts(self.ATTEMPTS)
+        backward = summarize_test_attempts(list(reversed(self.ATTEMPTS)))
+        self.assertEqual(forward, backward)
+
+    def test_any_failure_policy_refuses_to_hide_first_failure(self) -> None:
+        strict = summarize_test_attempts(self.ATTEMPTS, policy="any_failure")
+        self.assertEqual([c["case_key"] for c in strict["failed"]], ["a::broken", "a::flaky"])
+        self.assertEqual(strict["passed_on_retry"], [])
+        self.assertEqual([c["case_key"] for c in strict["clean_pass"]], ["a::clean"])
+
+    def test_incomplete_cases_carry_reasons_and_diagnostics(self) -> None:
+        records = [
+            {"case_key": "a::conflict", "attempt": 1, "outcome": "passed"},
+            {"case_key": "a::conflict", "attempt": 1, "outcome": "failed"},
+            {"case_key": "a::dup_ok", "attempt": 1, "outcome": "passed"},
+            {"case_key": "a::dup_ok", "attempt": 1, "outcome": "passed"},
+            {"case_key": "a::running", "attempt": 1, "outcome": "passed", "terminal": False},
+            {"case_key": "a::sharded", "run_id": "r1", "shard_id": "s1", "attempt": 1, "outcome": "passed"},
+        ]
+        result = summarize_test_attempts(records, expected_runs={"a::sharded": 2, "a::never": 1})
+        reasons = {c["case_key"]: c["reasons"] for c in result["incomplete"]}
+        self.assertEqual(reasons, {
+            "a::conflict": ["conflicting_duplicates"],
+            "a::never": ["no_records", "missing_runs"],
+            "a::running": ["missing_terminal"],
+            "a::sharded": ["missing_runs"],
+        })
+        self.assertEqual([c["case_key"] for c in result["clean_pass"]], ["a::dup_ok"])
+        self.assertEqual(result["diagnostics"]["policy"], "terminal_attempt")
+        self.assertEqual(len(result["diagnostics"]["conflicting_duplicates"]), 1)
+        self.assertEqual(result["diagnostics"]["conflicting_duplicates"][0]["records"][0]["outcome"], "passed")
+        self.assertEqual(result["diagnostics"]["collapsed_duplicates"], [
+            {"case_key": "a::dup_ok", "run_id": "", "shard_id": "", "attempt": 1, "copies": 2},
+        ])
+        by_key = {c["case_key"]: c for c in result["incomplete"]}
+        self.assertEqual(by_key["a::never"]["observed_runs"], 0)
+        self.assertEqual(by_key["a::sharded"]["missing_runs"], 1)
+        self.assertEqual(by_key["a::running"]["groups_without_terminal"], [{"run_id": "", "shard_id": ""}])
+
+    def test_empty_input_is_valid_and_invalid_input_raises(self) -> None:
+        empty = summarize_test_attempts([])
+        self.assertEqual(empty["summary"]["case_count"], 0)
+        self.assertFalse(empty["summary"]["has_failure"])
+
+        with self.assertRaises(InputInvalidError):
+            summarize_test_attempts(self.ATTEMPTS, policy="latest")
+        for bad in (
+            {"attempt": 1, "outcome": "passed"},
+            {"case_key": "a::x", "outcome": "passed"},
+            {"case_key": "a::x", "attempt": 0, "outcome": "passed"},
+            {"case_key": "a::x", "attempt": 1, "outcome": "flaky"},
+            {"case_key": "a::x", "attempt": 1, "outcome": "passed", "terminal": "yes"},
+            {"case_key": "a::x", "attempt": 1, "outcome": "passed", "run_id": 7},
+        ):
+            with self.subTest(record=bad), self.assertRaises(InputInvalidError):
+                summarize_test_attempts([bad])
+        with self.assertRaises(InputInvalidError):
+            summarize_test_attempts(self.ATTEMPTS, expected_runs={"a::clean": 0})
+        with self.assertRaises(InputInvalidError):
+            summarize_test_attempts(self.ATTEMPTS, expected_runs=["a::clean"])
 
 
 if __name__ == "__main__":

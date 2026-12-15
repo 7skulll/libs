@@ -187,5 +187,137 @@ class TestEvalKitExtensions(unittest.TestCase):
         self.assertAlmostEqual(summary["metrics"]["hit"], 0.5, places=4)
 
 
+class TestPromptPrefixDrift(unittest.TestCase):
+    BEFORE = {
+        "identity": {"model": "m1", "tokenizer": "t1"},
+        "blocks": [
+            {"digest": "s1", "region": "system", "tokens": 16},
+            {"digest": "t1", "region": "tools", "tokens": 16},
+            {"digest": "u1", "region": "messages[0]", "tokens": 16},
+        ],
+    }
+
+    def _after(self, *blocks, identity=None):
+        return {
+            "identity": identity if identity is not None else {"model": "m1", "tokenizer": "t1"},
+            "blocks": list(blocks),
+        }
+
+    def test_locates_first_divergence_and_shared_full_blocks(self):
+        from libs.eval_kit import diff_prompt_prefix
+
+        after = self._after(
+            {"digest": "s1", "region": "system", "tokens": 16},
+            {"digest": "t1", "region": "tools", "tokens": 16},
+            {"digest": "u2", "region": "messages[0]", "tokens": 16},
+        )
+        report = diff_prompt_prefix(
+            self.BEFORE, after, block_size=16, identity_fields=["model", "tokenizer"]
+        )
+        self.assertEqual(report["shared_blocks"], 2)
+        self.assertEqual(report["shared_full_blocks"], 2)
+        self.assertEqual(report["shared_tokens"], 32)
+        self.assertEqual(report["block_counts"], {"before": 3, "after": 3})
+        self.assertEqual(report["first_divergence"]["index"], 2)
+        self.assertEqual(report["first_divergence"]["reason"], "digest_mismatch")
+        self.assertEqual(report["first_divergence"]["before"]["region"], "messages[0]")
+        self.assertEqual(report["first_divergence"]["after"]["digest"], "u2")
+        self.assertEqual(report["incompatible"], [])
+        self.assertEqual(report["unknown"], [])
+
+        identical = diff_prompt_prefix(self.BEFORE, self.BEFORE, block_size=16)
+        self.assertIsNone(identical["first_divergence"])
+        self.assertEqual(identical["shared_full_blocks"], 3)
+
+    def test_region_relabel_and_shorter_side_do_not_break_comparison(self):
+        from libs.eval_kit import diff_prompt_prefix
+
+        relabeled = diff_prompt_prefix(
+            self.BEFORE,
+            self._after(
+                {"digest": "s1", "region": "prelude", "tokens": 16},
+                {"digest": "t1", "region": "tools", "tokens": 16},
+                {"digest": "u1", "region": "messages[0]", "tokens": 16},
+            ),
+            block_size=16,
+        )
+        self.assertEqual(relabeled["shared_full_blocks"], 3)
+        self.assertIsNone(relabeled["first_divergence"])
+
+        truncated = diff_prompt_prefix(
+            self.BEFORE,
+            self._after(
+                {"digest": "s1", "region": "system", "tokens": 16},
+                {"digest": "t1", "region": "tools", "tokens": 16},
+            ),
+            block_size=16,
+        )
+        self.assertEqual(truncated["first_divergence"]["reason"], "missing_in_after")
+        self.assertEqual(truncated["first_divergence"]["index"], 2)
+        self.assertIsNone(truncated["first_divergence"]["after"])
+
+    def test_partial_block_stops_full_block_reuse(self):
+        from libs.eval_kit import diff_prompt_prefix
+
+        report = diff_prompt_prefix(
+            self.BEFORE,
+            self._after(
+                {"digest": "s1", "region": "system", "tokens": 8},
+                {"digest": "t1", "region": "tools", "tokens": 16},
+                {"digest": "u1", "region": "messages[0]", "tokens": 16},
+            ),
+            block_size=16,
+        )
+        self.assertEqual(report["shared_blocks"], 3)
+        self.assertEqual(report["shared_full_blocks"], 0)
+        self.assertEqual(report["shared_tokens"], 0)
+
+    def test_identity_mismatch_zeroes_reuse_and_missing_evidence_is_separate(self):
+        from libs.eval_kit import diff_prompt_prefix
+
+        mismatched = diff_prompt_prefix(
+            self.BEFORE,
+            self._after(*self.BEFORE["blocks"], identity={"model": "m2", "tokenizer": "t1"}),
+            block_size=16,
+            identity_fields=["model", "tokenizer"],
+        )
+        self.assertEqual(mismatched["shared_full_blocks"], 0)
+        self.assertEqual(mismatched["shared_tokens"], 0)
+        self.assertIsNone(mismatched["first_divergence"])
+        self.assertEqual(mismatched["incompatible"], [
+            {"field": "model", "before": "m1", "after": "m2"},
+        ])
+
+        partial_evidence = diff_prompt_prefix(
+            self.BEFORE,
+            self._after(*self.BEFORE["blocks"], identity={"model": "m1"}),
+            block_size=16,
+            identity_fields=["model", "adapter"],
+        )
+        self.assertEqual(partial_evidence["unknown"], [
+            {"reason": "missing_identity_field", "field": "adapter", "side": "before"},
+            {"reason": "missing_identity_field", "field": "adapter", "side": "after"},
+        ])
+        self.assertEqual(partial_evidence["shared_full_blocks"], 3)
+
+        bare_sequences = diff_prompt_prefix(
+            self.BEFORE["blocks"], self.BEFORE["blocks"], block_size=16
+        )
+        self.assertEqual(bare_sequences["shared_tokens"], 48)
+
+    def test_rejects_invalid_blocks_and_parameters(self):
+        from libs.eval_kit import diff_prompt_prefix
+
+        with self.assertRaises(InputInvalidError):
+            diff_prompt_prefix(self.BEFORE, self.BEFORE, block_size=0)
+        with self.assertRaises(InputInvalidError):
+            diff_prompt_prefix(self.BEFORE, self.BEFORE, block_size=16, identity_fields="model")
+        with self.assertRaises(InputInvalidError):
+            diff_prompt_prefix(self.BEFORE, "not-blocks", block_size=16)
+        for bad in ({"region": "system"}, {"digest": ""}, {"digest": "s1", "tokens": 17}, "s1"):
+            with self.subTest(block=bad), self.assertRaises(InputInvalidError):
+                diff_prompt_prefix(self.BEFORE, self._after(bad), block_size=16)
+
+
 if __name__ == "__main__":
     unittest.main()

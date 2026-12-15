@@ -100,9 +100,11 @@
 | 任务词 | 公开入口 | 适用场景 | 领域说明 |
 |---|---|---|---|
 | JUnit XML、pytest/Surefire 报告、测试回归差分、漏跑检测 | `libs.verify_kit.parse_junit_cases`、`libs.verify_kit.diff_test_runs` | 归一多框架测试报告，按精确用例键识别新增失败、恢复与未运行用例 | [测试报告解析与回归差分](docs/verify.md#junit-报告解析与回归差分) |
+| 自动重试、尝试号、首次失败证据、失败后重试通过 | `libs.verify_kit.summarize_test_attempts` | 单次运行内按显式尝试号解释重复记录，区分首次通过、重试通过、最终失败与证据不足 | [测试尝试归并](docs/verify.md#测试尝试归并) |
 | wheel / JAR 发布包成员校验、产物清单、跨版本文件差分 | `libs.verify_kit.check_artifact_manifest`、`libs.verify_kit.diff_artifact_manifests` | 根据交付规则检查遗漏、额外或禁止文件，并按路径和 SHA-256 比较版本 | [发布产物清单](docs/verify.md#发布产物清单) |
 | A/B 评测配对、样本覆盖审计、配对 Bootstrap 置信区间 | `libs.eval_kit.align_eval_cases`、`libs.eval_kit.paired_delta_interval` | 严格按用例 ID 与评测协议对齐 A/B 结果，计算固定种子配对差分与置信区间 | [配对对齐与置信区间](docs/eval.md#配对对齐与置信区间) |
 | 二元通过率 Wilson/Newcombe 区间、防篡改预登记、严格漂移回放 Cassette、RAG IR 指标 | `libs.eval_kit.compare_binary_arms`、`libs.eval_kit.freeze_protocol`、`libs.eval_kit.ReplayCassette`、`libs.eval_kit.compute_ir_metrics` | 计算两臂二元通过率区间、冻结校验预登记协议、严格检测回放漂移并统计 P/R/MRR/NDCG@K 与拒答率 | [公开接口](docs/eval.md#公开接口) |
+| 提示缓存未命中、前缀复用、首个变化区域、块对齐 | `libs.eval_kit.diff_prompt_prefix` | 比较两次已渲染请求的有序块摘要，给出公共满块数、首个变化区域与身份不一致项 | [提示前缀漂移诊断](docs/eval.md#提示前缀漂移诊断) |
 
 ### RAG 检索与上下文装配
 

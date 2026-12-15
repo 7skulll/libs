@@ -12,6 +12,18 @@
 
 相关入口为 `parse_junit_cases`、`diff_test_runs`。
 
+## 测试尝试归并
+
+`diff_test_runs()` 处理「两次运行之间」的对比，任一侧出现重复 `case_key` 就归入 `incomparable`。当同一份报告里存在自动重试产生的多条记录时，用 `summarize_test_attempts()` 在单次运行内按显式尝试号解释重复，保留首败与终态证据。
+
+每条尝试记录需要 `case_key`、`attempt`（`>= 1` 的整数）和 `outcome`（`passed/failed/error/skipped`），可选 `run_id`、`shard_id`（缺省视为同一次运行、同一分片）、`message` 与 `terminal`（缺省 `True`，`False` 表示该次尝试尚未收尾）。JUnit XML 本身不带尝试号，尝试号与运行标识由调用方从 CI 或测试框架的事件流补齐；只导出最终 JUnit 的系统无法补回第一次失败。
+
+- `policy="terminal_attempt"`（默认）以每个 `(run_id, shard_id)` 分组的最大尝试号为终态：终态全部通过且此前出现过失败归入 `passed_on_retry`，从未失败归入 `clean_pass`。
+- `policy="any_failure"` 用于不允许重试掩盖首败的门禁：任意一次尝试失败即归入 `failed`。
+- 终态为 `skipped`（且无失败）的用例单列在 `skipped`，不混入通过或失败。
+- 证据不足的用例归入 `incomplete` 并在 `reasons` 说明：同一 `(case_key, run_id, shard_id, attempt)` 的重复记录内容不一致（`conflicting_duplicates`）、缺少终态记录（`missing_terminal`）、运行数少于 `expected_runs`（`missing_runs`）或完全没有记录（`no_records`）。内容完全一致的重复记录会被合并，并记入 `diagnostics.collapsed_duplicates`。
+- 结果只由记录内容决定，与事件到达顺序无关；各分组按 `case_key` 升序。
+
 ## 发布产物清单
 
 从实际构建的 wheel、JAR 或其他交付物取得完整文件清单，再传入 `ArtifactMember` 序列。`path` 是使用 `/` 分隔的相对文件路径，不含空段、`.` 或 `..` 段。采集时跳过目录条目并保留重复文件名。可选 `sha256` 为文件内容的 64 位十六进制 SHA-256，大小写等价，缺失可省略或传 `None`。
@@ -41,6 +53,7 @@ assert diff_artifact_manifests(previous, current)["changed"] == ["demo/templates
 
 - `parse_junit_cases(xml_bytes, *, producer="generic", run_scope=None, max_bytes=MAX_JUNIT_BYTES) -> dict` — 安全解析 JUnit XML，返回标准化用例列表、汇总计数与重复键/空报告诊断
 - `diff_test_runs(baseline, current, *, expected_scope=None) -> dict` — 对比基线与当前测试运行，输出 `new_failures`、`recovered`、`persistent_failures`、`newly_skipped`、`not_run`、`incomparable`、`new_passes` 与 `summary`
+- `summarize_test_attempts(records, *, expected_runs=None, policy="terminal_attempt") -> dict` — 单次运行内按尝试号归并重复记录，输出 `clean_pass`、`passed_on_retry`、`failed`、`skipped`、`incomplete`、`diagnostics` 与 `summary`（`ATTEMPT_POLICIES` 为合法策略集合）
 - `ArtifactMember`、`check_artifact_manifest`、`diff_artifact_manifests` — [发布产物成员校验与差分](#发布产物清单)
 
 ## 组合示例
@@ -60,6 +73,27 @@ diff = diff_test_runs(parse_junit_cases(base_xml), parse_junit_cases(curr_xml))
 assert [c["case_key"] for c in diff["new_failures"]] == ["app.auth::test_login"]
 assert [c["case_key"] for c in diff["not_run"]] == ["app.pay::test_refund"]
 assert diff["summary"]["has_regression"] is True
+```
+
+## 测试尝试归并示例
+
+```python
+from libs.verify_kit import summarize_test_attempts
+
+attempts = [
+    {"case_key": "app.pay::test_refund", "run_id": "ci-42", "attempt": 1, "outcome": "failed", "message": "timeout"},
+    {"case_key": "app.pay::test_refund", "run_id": "ci-42", "attempt": 2, "outcome": "passed"},
+    {"case_key": "app.auth::test_login", "run_id": "ci-42", "attempt": 1, "outcome": "passed"},
+]
+
+result = summarize_test_attempts(attempts, expected_runs={"app.auth::test_login": 2})
+assert [c["case_key"] for c in result["passed_on_retry"]] == ["app.pay::test_refund"]
+assert result["passed_on_retry"][0]["first_failure"]["message"] == "timeout"
+assert [c["case_key"] for c in result["incomplete"]] == ["app.auth::test_login"]
+assert result["incomplete"][0]["reasons"] == ["missing_runs"]
+
+strict = summarize_test_attempts(attempts, policy="any_failure")
+assert [c["case_key"] for c in strict["failed"]] == ["app.pay::test_refund"]
 ```
 
 [查看 verify_kit 实现](../verify_kit.py)

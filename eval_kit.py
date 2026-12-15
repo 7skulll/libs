@@ -5,10 +5,12 @@
 2. ``wilson_interval`` / ``newcombe_diff_interval`` / ``compare_binary_arms``：二元通过率区间与三类缺失分离对比；
 3. ``canonical_sha256`` / ``freeze_protocol`` / ``verify_protocol``：防篡改评测预登记协议冻结与校验；
 4. ``fingerprint_request`` / ``ReplayCassette``：严格漂移检测的确定性录制/回放；
-5. ``compute_ir_metrics`` / ``compute_judgment_coverage`` / ``summarize_rag_eval``：RAG 检索 IR 指标与拒答口径汇总。
+5. ``diff_prompt_prefix``：两次已渲染请求的有序块前缀差分，定位首个影响复用的变化区域；
+6. ``compute_ir_metrics`` / ``compute_judgment_coverage`` / ``summarize_rag_eval``：RAG 检索 IR 指标与拒答口径汇总。
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from copy import deepcopy
 import hashlib
 import json
@@ -552,7 +554,168 @@ class ReplayCassette:
 
 
 # ---------------------------------------------------------------------------
-# 5. RAG / IR Retrieval Metrics & Judgment Coverage
+# 5. Rendered Prompt Prefix Drift Diagnosis
+# ---------------------------------------------------------------------------
+
+
+def _normalize_prefix_side(side: Any, label: str, block_size: int) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    if isinstance(side, Mapping):
+        blocks = side.get("blocks")
+        identity = side.get("identity", {})
+        if not isinstance(identity, Mapping):
+            raise InputInvalidError(f"{label}.identity must be a mapping")
+    elif isinstance(side, Sequence) and not isinstance(side, (str, bytes, bytearray)):
+        blocks = side
+        identity = {}
+    else:
+        raise InputInvalidError(f"{label} must be a mapping with 'blocks' or a sequence of blocks")
+    if isinstance(blocks, (str, bytes, bytearray)) or not isinstance(blocks, Sequence):
+        raise InputInvalidError(f"{label}.blocks must be a sequence of block mappings")
+
+    normalized: list[dict[str, Any]] = []
+    for idx, block in enumerate(blocks):
+        field = f"{label}.blocks[{idx}]"
+        if not isinstance(block, Mapping):
+            raise InputInvalidError(f"{field} must be a mapping")
+        digest = block.get("digest")
+        if not isinstance(digest, str) or not digest.strip():
+            raise InputInvalidError(f"{field}.digest must be a non-empty string")
+        region = block.get("region")
+        if region is not None and not isinstance(region, str):
+            raise InputInvalidError(f"{field}.region must be a string or None")
+        tokens = block.get("tokens")
+        if tokens is not None:
+            if isinstance(tokens, bool) or not isinstance(tokens, int) or tokens < 1:
+                raise InputInvalidError(f"{field}.tokens must be an integer >= 1 or None")
+            if tokens > block_size:
+                raise InputInvalidError(
+                    f"{field}.tokens ({tokens}) exceeds block_size ({block_size}); blocks must share one alignment"
+                )
+        normalized.append({"digest": digest, "region": region, "tokens": tokens})
+    return normalized, dict(identity)
+
+
+def diff_prompt_prefix(
+    before: Any,
+    after: Any,
+    *,
+    block_size: int,
+    identity_fields: Sequence[str] = (),
+) -> dict[str, Any]:
+    """比较两次已渲染请求的有序块前缀，定位首个影响前缀复用的变化区域。
+
+    输入：``before`` / ``after`` 为 ``{"blocks": [...], "identity": {...}}``，也可直接传块序列
+    （此时身份信息为空）。每块含 ``digest``（调用方用同一 tokenizer、模板和对齐协议算出的非空摘要），
+    可选 ``region``（如 ``system``、``tools``、``messages[0]``）与 ``tokens``（`1..block_size` 的整数，
+    缺省视为满块）。``block_size`` 是块对齐粒度；``identity_fields`` 指定要比较的身份字段
+    （建议包含模型版本、适配器、tokenizer 与模板标识）。
+
+    输出：``{block_size, block_counts, shared_blocks, shared_full_blocks, shared_tokens,
+    first_divergence, incompatible, unknown}``。``shared_blocks`` 是摘要相同的连续前缀块数，
+    ``shared_full_blocks`` 只统计其中的满块（前缀缓存只复用完整块，遇到非满块即停止累计），
+    ``shared_tokens`` 按声明的块 token 数求和，缺声明时按 ``block_size`` 推算。
+    ``first_divergence`` 给出首个不同块的下标、原因（``digest_mismatch`` / ``missing_in_after`` /
+    ``missing_in_before``）与两侧块证据；两侧完全一致时为 ``None``。
+    ``incompatible`` 列出取值不同的身份字段；``unknown`` 列出缺失的身份字段证据。
+    ``incompatible`` 非空时 ``shared_full_blocks`` 与 ``shared_tokens`` 归零，避免被误当作可复用前缀。
+
+    失败：``block_size`` 不是正整数、块不是映射、缺少 ``digest``、``tokens`` 越界或
+    ``identity_fields`` 不是非空字符串序列时抛 ``InputInvalidError``。
+    副作用：无（纯计算，不请求模型，不读写文件）。本接口只比较调用方提供的块摘要，
+    不代表托管端真实序列化，也不能推断实际缓存命中；相同前缀仍可能因淘汰、路由或隔离而未命中。
+    """
+    if isinstance(block_size, bool) or not isinstance(block_size, int) or block_size < 1:
+        raise InputInvalidError("block_size must be an integer >= 1")
+    if isinstance(identity_fields, (str, bytes, bytearray)) or not isinstance(identity_fields, Sequence):
+        raise InputInvalidError("identity_fields must be a sequence of non-empty strings")
+    fields: list[str] = []
+    for idx, name in enumerate(identity_fields):
+        if not isinstance(name, str) or not name.strip():
+            raise InputInvalidError(f"identity_fields[{idx}] must be a non-empty string")
+        fields.append(name.strip())
+
+    before_blocks, before_identity = _normalize_prefix_side(before, "before", block_size)
+    after_blocks, after_identity = _normalize_prefix_side(after, "after", block_size)
+
+    incompatible: list[dict[str, Any]] = []
+    unknown: list[dict[str, Any]] = []
+    for name in fields:
+        missing_sides = [
+            side for side, ident in (("before", before_identity), ("after", after_identity))
+            if name not in ident
+        ]
+        for side in missing_sides:
+            unknown.append({"reason": "missing_identity_field", "field": name, "side": side})
+        if missing_sides:
+            continue
+        left, right = before_identity[name], after_identity[name]
+        if canonical_sha256(left) != canonical_sha256(right):
+            incompatible.append({"field": name, "before": left, "after": right})
+
+    block_counts = {"before": len(before_blocks), "after": len(after_blocks)}
+    if incompatible:
+        return {
+            "block_size": block_size,
+            "block_counts": block_counts,
+            "shared_blocks": 0,
+            "shared_full_blocks": 0,
+            "shared_tokens": 0,
+            "first_divergence": None,
+            "incompatible": incompatible,
+            "unknown": unknown,
+        }
+
+    shared_blocks = 0
+    shared_full_blocks = 0
+    counting_full = True
+    for left, right in zip(before_blocks, after_blocks):
+        if left["digest"] != right["digest"]:
+            break
+        shared_blocks += 1
+        is_full = all(
+            block["tokens"] is None or block["tokens"] == block_size for block in (left, right)
+        )
+        if counting_full and is_full:
+            shared_full_blocks += 1
+        else:
+            counting_full = False
+
+    full_before = before_blocks[:shared_full_blocks]
+    full_after = after_blocks[:shared_full_blocks]
+    if full_before and all(b["tokens"] is not None for b in full_before) and all(
+        b["tokens"] is not None for b in full_after
+    ):
+        shared_tokens = sum(b["tokens"] for b in full_before)
+    else:
+        shared_tokens = shared_full_blocks * block_size
+
+    first_divergence: dict[str, Any] | None = None
+    if shared_blocks < max(block_counts["before"], block_counts["after"]):
+        index = shared_blocks
+        left = before_blocks[index] if index < block_counts["before"] else None
+        right = after_blocks[index] if index < block_counts["after"] else None
+        if left is not None and right is not None:
+            reason = "digest_mismatch"
+        elif right is None:
+            reason = "missing_in_after"
+        else:
+            reason = "missing_in_before"
+        first_divergence = {"index": index, "reason": reason, "before": left, "after": right}
+
+    return {
+        "block_size": block_size,
+        "block_counts": block_counts,
+        "shared_blocks": shared_blocks,
+        "shared_full_blocks": shared_full_blocks,
+        "shared_tokens": shared_tokens,
+        "first_divergence": first_divergence,
+        "incompatible": incompatible,
+        "unknown": unknown,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 6. RAG / IR Retrieval Metrics & Judgment Coverage
 # ---------------------------------------------------------------------------
 
 
@@ -696,6 +859,7 @@ __all__ = [
     "compare_binary_arms",
     "compute_ir_metrics",
     "compute_judgment_coverage",
+    "diff_prompt_prefix",
     "fingerprint_request",
     "freeze_protocol",
     "newcombe_diff_interval",

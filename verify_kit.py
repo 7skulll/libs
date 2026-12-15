@@ -3,7 +3,8 @@
 提供：
 1. ``parse_junit_cases``：安全解析 pytest / Maven Surefire 等 JUnit XML 报告为标准用例记录；
 2. ``diff_test_runs``：对比基线与当前测试运行，明确区分新增失败、恢复、持续失败、新增跳过、未运行与不可比用例；
-3. ``check_artifact_manifest`` / ``diff_artifact_manifests``：校验发布包成员契约并对比成员变化。
+3. ``summarize_test_attempts``：在单次运行内按显式尝试号归并重复记录，保留首败与终态证据；
+4. ``check_artifact_manifest`` / ``diff_artifact_manifests``：校验发布包成员契约并对比成员变化。
 """
 from __future__ import annotations
 
@@ -18,6 +19,7 @@ from libs.core.errors import BudgetExceededError, InputInvalidError
 MAX_JUNIT_BYTES = 10 * 1024 * 1024  # 10 MiB
 TEST_OUTCOMES = frozenset({"passed", "failed", "error", "skipped"})
 _FAILING_OUTCOMES = frozenset({"failed", "error"})
+ATTEMPT_POLICIES = frozenset({"terminal_attempt", "any_failure"})
 
 
 class _ArtifactPath(TypedDict):
@@ -458,11 +460,239 @@ def diff_test_runs(
     }
 
 
+def _normalize_attempt_record(record: Any, index: int) -> dict[str, Any]:
+    field = f"records[{index}]"
+    if not isinstance(record, Mapping):
+        raise InputInvalidError(f"{field} must be a mapping")
+    case_key = record.get("case_key")
+    if not isinstance(case_key, str) or not case_key.strip():
+        raise InputInvalidError(f"{field} missing non-empty 'case_key'")
+    outcome = record.get("outcome")
+    if outcome not in TEST_OUTCOMES:
+        raise InputInvalidError(
+            f"{field} has invalid outcome {outcome!r}; expected one of {sorted(TEST_OUTCOMES)}"
+        )
+    attempt = record.get("attempt")
+    if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1:
+        raise InputInvalidError(f"{field}.attempt must be an integer >= 1")
+    run_id = record.get("run_id", "")
+    if not isinstance(run_id, str):
+        raise InputInvalidError(f"{field}.run_id must be a string")
+    shard_id = record.get("shard_id", "")
+    if not isinstance(shard_id, str):
+        raise InputInvalidError(f"{field}.shard_id must be a string")
+    terminal = record.get("terminal", True)
+    if not isinstance(terminal, bool):
+        raise InputInvalidError(f"{field}.terminal must be a bool")
+    message = record.get("message")
+    if message is not None and not isinstance(message, str):
+        raise InputInvalidError(f"{field}.message must be a string or None")
+    return {
+        "case_key": case_key.strip(),
+        "run_id": run_id.strip(),
+        "shard_id": shard_id.strip(),
+        "attempt": attempt,
+        "outcome": outcome,
+        "message": message,
+        "terminal": terminal,
+    }
+
+
+def _attempt_evidence(record: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "run_id": record["run_id"],
+        "shard_id": record["shard_id"],
+        "attempt": record["attempt"],
+        "outcome": record["outcome"],
+        "message": record["message"],
+    }
+
+
+def _attempt_sort_key(record: dict[str, Any]) -> tuple[int, str, str]:
+    return (record["attempt"], record["run_id"], record["shard_id"])
+
+
+def summarize_test_attempts(
+    records: Sequence[dict[str, Any]],
+    *,
+    expected_runs: Mapping[str, int] | None = None,
+    policy: str = "terminal_attempt",
+) -> dict[str, Any]:
+    """在单次运行内按显式尝试号归并同一用例的多次尝试，保留首败与终态证据。
+
+    输入：``records`` 为标准化尝试记录序列，每条含 ``case_key``、``attempt``（>= 1 的整数）、
+    ``outcome``（``passed/failed/error/skipped``），可选 ``run_id``、``shard_id``（缺省视为同一次运行、
+    同一分片）、``message``、``terminal``（缺省 ``True``；``False`` 表示该次尝试尚未收尾）。
+    ``expected_runs`` 为 ``case_key -> 预期运行数``（``run_id``/``shard_id`` 组合数），用于识别缺失运行。
+    ``policy`` 决定终态判定：``terminal_attempt`` 以每个运行分组的最大尝试号为终态，
+    ``any_failure`` 则任一次失败即判失败（不允许重试掩盖首败）。
+
+    输出：``{clean_pass, passed_on_retry, failed, skipped, incomplete, diagnostics, summary}``。
+    前四个分组按 ``case_key`` 升序，每条附 ``observed_runs``、``expected_runs``、``missing_runs``、
+    ``attempt_count``、``first_failure``（最早失败尝试的证据或 ``None``）、``terminals``（各运行分组终态证据）
+    与 ``reasons``。``incomplete`` 收录证据不足的用例：同一 ``(case_key, run_id, shard_id, attempt)``
+    出现内容不一致的重复、缺少终态记录、运行数不足预期或完全没有记录。
+    ``diagnostics`` 含 ``policy``、``conflicting_duplicates``（冲突重复的完整证据）与
+    ``collapsed_duplicates``（内容一致而已合并的重复标识）。结果只由记录内容决定，与到达顺序无关。
+
+    失败：记录不是映射、缺少 ``case_key``/``attempt``、``outcome`` 非法、``expected_runs`` 值不是
+    正整数或 ``policy`` 未知时抛 ``InputInvalidError``。空 ``records`` 是有效输入，返回空分组。
+    副作用：无（纯计算，不读文件、不启动测试、不触发重试）。
+    """
+    if isinstance(records, (str, bytes, bytearray)) or not isinstance(records, Sequence):
+        raise InputInvalidError("records must be a sequence of attempt records")
+    if policy not in ATTEMPT_POLICIES:
+        raise InputInvalidError(
+            f"Unknown policy {policy!r}; expected one of {sorted(ATTEMPT_POLICIES)}"
+        )
+    if expected_runs is not None:
+        if not isinstance(expected_runs, Mapping):
+            raise InputInvalidError("expected_runs must be a mapping of case_key to positive int")
+        for key, value in expected_runs.items():
+            if not isinstance(key, str) or not key.strip():
+                raise InputInvalidError("expected_runs keys must be non-empty strings")
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise InputInvalidError(
+                    f"expected_runs[{key!r}] must be an integer >= 1, got: {value!r}"
+                )
+
+    by_case: dict[str, dict[tuple[str, str, int], list[dict[str, Any]]]] = {}
+    for index, raw in enumerate(records):
+        record = _normalize_attempt_record(raw, index)
+        identity = (record["run_id"], record["shard_id"], record["attempt"])
+        by_case.setdefault(record["case_key"], {}).setdefault(identity, []).append(record)
+
+    buckets: dict[str, list[dict[str, Any]]] = {
+        "clean_pass": [], "passed_on_retry": [], "failed": [], "skipped": [], "incomplete": [],
+    }
+    conflicting: list[dict[str, Any]] = []
+    collapsed: list[dict[str, Any]] = []
+
+    for case_key in sorted(set(by_case) | set(expected_runs or {})):
+        expected = (expected_runs or {}).get(case_key)
+        identities = by_case.get(case_key, {})
+        case_conflicts: list[dict[str, Any]] = []
+        groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        attempt_count = 0
+        for identity in sorted(identities):
+            dupes = identities[identity]
+            signatures = {
+                (r["outcome"], r["message"], r["terminal"]) for r in dupes
+            }
+            if len(signatures) > 1:
+                entry = {
+                    "case_key": case_key,
+                    "run_id": identity[0],
+                    "shard_id": identity[1],
+                    "attempt": identity[2],
+                    "records": [_attempt_evidence(r) for r in sorted(dupes, key=_attempt_sort_key)],
+                }
+                case_conflicts.append(entry)
+                conflicting.append(entry)
+                continue
+            if len(dupes) > 1:
+                collapsed.append({
+                    "case_key": case_key,
+                    "run_id": identity[0],
+                    "shard_id": identity[1],
+                    "attempt": identity[2],
+                    "copies": len(dupes),
+                })
+            record = dupes[0]
+            attempt_count += 1
+            groups.setdefault((identity[0], identity[1]), []).append(record)
+
+        observed_runs = len(groups)
+        missing_runs = max(0, expected - observed_runs) if expected is not None else 0
+        all_records = sorted(
+            (r for group in groups.values() for r in group), key=_attempt_sort_key
+        )
+        first_failure = next(
+            (r for r in all_records if r["outcome"] in _FAILING_OUTCOMES), None
+        )
+        terminals: list[dict[str, Any]] = []
+        groups_without_terminal: list[dict[str, str]] = []
+        for group_key in sorted(groups):
+            terminal_records = [r for r in groups[group_key] if r["terminal"]]
+            if not terminal_records:
+                groups_without_terminal.append({"run_id": group_key[0], "shard_id": group_key[1]})
+                continue
+            terminals.append(_attempt_evidence(max(terminal_records, key=_attempt_sort_key)))
+
+        reasons: list[str] = []
+        if not identities:
+            reasons.append("no_records")
+        if case_conflicts:
+            reasons.append("conflicting_duplicates")
+        if groups_without_terminal:
+            reasons.append("missing_terminal")
+        if missing_runs:
+            reasons.append("missing_runs")
+
+        entry = {
+            "case_key": case_key,
+            "observed_runs": observed_runs,
+            "expected_runs": expected,
+            "missing_runs": missing_runs,
+            "attempt_count": attempt_count,
+            "first_failure": _attempt_evidence(first_failure) if first_failure else None,
+            "terminals": terminals,
+            "reasons": reasons,
+        }
+        if reasons:
+            if groups_without_terminal:
+                entry["groups_without_terminal"] = groups_without_terminal
+            buckets["incomplete"].append(entry)
+            continue
+
+        has_failure = first_failure is not None
+        terminal_outcomes = {t["outcome"] for t in terminals}
+        if policy == "any_failure":
+            if has_failure:
+                buckets["failed"].append(entry)
+            elif terminal_outcomes == {"passed"}:
+                buckets["clean_pass"].append(entry)
+            else:
+                entry["reasons"] = ["terminal_skipped"]
+                buckets["skipped"].append(entry)
+        else:
+            if terminal_outcomes & _FAILING_OUTCOMES:
+                buckets["failed"].append(entry)
+            elif terminal_outcomes != {"passed"}:
+                entry["reasons"] = ["terminal_skipped"]
+                buckets["skipped"].append(entry)
+            elif has_failure:
+                buckets["passed_on_retry"].append(entry)
+            else:
+                buckets["clean_pass"].append(entry)
+
+    return {
+        **buckets,
+        "diagnostics": {
+            "policy": policy,
+            "conflicting_duplicates": conflicting,
+            "collapsed_duplicates": collapsed,
+        },
+        "summary": {
+            "case_count": sum(len(v) for v in buckets.values()),
+            "clean_pass_count": len(buckets["clean_pass"]),
+            "passed_on_retry_count": len(buckets["passed_on_retry"]),
+            "failed_count": len(buckets["failed"]),
+            "skipped_count": len(buckets["skipped"]),
+            "incomplete_count": len(buckets["incomplete"]),
+            "has_failure": bool(buckets["failed"]),
+            "has_incomplete": bool(buckets["incomplete"]),
+        },
+    }
+
+
 __all__ = [
     "MAX_JUNIT_BYTES",
     "TEST_OUTCOMES",
+    "ATTEMPT_POLICIES",
     "parse_junit_cases",
     "diff_test_runs",
+    "summarize_test_attempts",
     "ArtifactMember",
     "check_artifact_manifest",
     "diff_artifact_manifests",
