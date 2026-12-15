@@ -37,6 +37,7 @@ from libs.core.errors import (
     SourceUnavailableError,
 )
 from libs.core.io import write_text
+from libs.media_kit import build_video_encode_args
 
 # ---------------------------------------------------------------------------
 # 1. 确定性帧动画数学（纯标准库，无 I/O）
@@ -1127,6 +1128,7 @@ def burn_subtitles(
     fonts_dir: str | pathlib.Path | None = None,
     crf: int = 20,
     preset: str = "medium",
+    encoder: str = "cpu",
     timeout_seconds: float = 180.0,
     ffmpeg_bin: str = "ffmpeg",
 ) -> pathlib.Path:
@@ -1159,6 +1161,9 @@ def burn_subtitles(
             raise InputInvalidError(f"fonts_dir not found: {fd_path}")
         vf += f":fontsdir='{_escape_ffmpeg_filter_path(fd_path)}'"
 
+    v_args = build_video_encode_args(
+        encoder=encoder, crf=crf, preset=preset, pix_fmt="yuv420p", ffmpeg_bin=ff
+    )
     tmp = _atomic_tmp_path(out)
     try:
         cmd = [
@@ -1170,14 +1175,7 @@ def burn_subtitles(
             str(v_in),
             "-vf",
             vf,
-            "-c:v",
-            "libx264",
-            "-pix_fmt",
-            "yuv420p",
-            "-crf",
-            str(crf),
-            "-preset",
-            preset,
+            *v_args,
             "-c:a",
             "copy",
             "-movflags",
@@ -1207,6 +1205,7 @@ def render_motion_image_clip(
     pan_end_focus: tuple[float, float] | None = None,
     crf: int = 20,
     preset: str = "medium",
+    encoder: str = "cpu",
     timeout_seconds: float = 120.0,
     ffmpeg_bin: str = "ffmpeg",
 ) -> pathlib.Path:
@@ -1271,6 +1270,9 @@ def render_motion_image_clip(
         f"format=yuv420p"
     )
 
+    v_args = build_video_encode_args(
+        encoder=encoder, crf=crf, preset=preset, pix_fmt="yuv420p", ffmpeg_bin=ff
+    )
     tmp = _atomic_tmp_path(out, suffix=".mp4")
     try:
         cmd = [
@@ -1288,14 +1290,7 @@ def render_motion_image_clip(
             str(total_frames),
             "-r",
             str(fps),
-            "-c:v",
-            "libx264",
-            "-pix_fmt",
-            "yuv420p",
-            "-crf",
-            str(crf),
-            "-preset",
-            preset,
+            *v_args,
             "-an",
             "-movflags",
             "+faststart",
@@ -1325,6 +1320,7 @@ def concatenate_with_transitions(
     channels: int = 2,
     crf: int = 20,
     preset: str = "medium",
+    encoder: str = "cpu",
     timeout_seconds: float = 300.0,
     ffmpeg_bin: str = "ffmpeg",
     ffprobe_bin: str = "ffprobe",
@@ -1420,6 +1416,9 @@ def concatenate_with_transitions(
         v_out = f"[{prev_v}]"
         a_out = f"[{prev_a}]" if audio_mode == "keep" else None
 
+    v_args = build_video_encode_args(
+        encoder=encoder, crf=crf, preset=preset, pix_fmt="yuv420p", ffmpeg_bin=ff
+    )
     out = pathlib.Path(output_path)
     tmp = _atomic_tmp_path(out, suffix=".mp4")
     try:
@@ -1433,14 +1432,7 @@ def concatenate_with_transitions(
             cmd.append("-an")
         cmd.extend(
             [
-                "-c:v",
-                "libx264",
-                "-pix_fmt",
-                "yuv420p",
-                "-crf",
-                str(crf),
-                "-preset",
-                preset,
+                *v_args,
                 "-movflags",
                 "+faststart",
                 str(tmp),
@@ -1471,6 +1463,7 @@ def overlay_visual_layer(
     overlay_is_still: bool = False,
     crf: int = 20,
     preset: str = "medium",
+    encoder: str = "cpu",
     timeout_seconds: float = 180.0,
     ffmpeg_bin: str = "ffmpeg",
     ffprobe_bin: str = "ffprobe",
@@ -1525,6 +1518,9 @@ def overlay_visual_layer(
         elif ov_p.suffix.lower() == ".webm":
             # FFmpeg's default vp9 decoder strips alpha; libvpx-vp9 preserves yuva420p
             cmd.extend(["-c:v", "libvpx-vp9"])
+        v_args = build_video_encode_args(
+            encoder=encoder, crf=crf, preset=preset, pix_fmt="yuv420p", color_bt709=True, ffmpeg_bin=ff
+        )
         cmd.extend(
             [
                 "-i",
@@ -1535,16 +1531,7 @@ def overlay_visual_layer(
                 "[vout]",
                 "-map",
                 "0:a?",
-                "-c:v",
-                "libx264",
-                "-pix_fmt",
-                "yuv420p",
-                "-color_range",
-                "tv",
-                "-crf",
-                str(crf),
-                "-preset",
-                preset,
+                *v_args,
                 "-c:a",
                 "copy",
                 "-movflags",
@@ -1573,6 +1560,7 @@ def apply_color_grade(
     grain: float = 0.0,
     crf: int = 20,
     preset: str = "medium",
+    encoder: str = "cpu",
     timeout_seconds: float = 180.0,
     ffmpeg_bin: str = "ffmpeg",
 ) -> pathlib.Path:
@@ -1607,6 +1595,9 @@ def apply_color_grade(
         filters.append(f"noise=alls={int(round(grain))}:allf=t+u")
     filters.append("format=yuv420p")
 
+    v_args = build_video_encode_args(
+        encoder=encoder, crf=crf, preset=preset, pix_fmt="yuv420p", color_bt709=True, ffmpeg_bin=ff
+    )
     tmp = _atomic_tmp_path(out, suffix=".mp4")
     try:
         cmd = [
@@ -1618,22 +1609,7 @@ def apply_color_grade(
             str(v_in),
             "-vf",
             ",".join(filters),
-            "-c:v",
-            "libx264",
-            "-pix_fmt",
-            "yuv420p",
-            "-color_range",
-            "tv",
-            "-colorspace",
-            "bt709",
-            "-color_primaries",
-            "bt709",
-            "-color_trc",
-            "bt709",
-            "-crf",
-            str(crf),
-            "-preset",
-            preset,
+            *v_args,
             "-c:a",
             "copy",
             "-movflags",

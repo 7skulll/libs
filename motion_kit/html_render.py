@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from concurrent.futures import ProcessPoolExecutor
 import os
 import pathlib
 import subprocess
@@ -17,20 +18,26 @@ from libs.core.errors import (
     InputInvalidError,
     SourceUnavailableError,
 )
+from libs.media_kit import build_video_encode_args
 from libs.motion_kit._legacy import _atomic_tmp_path, _require_bin, _validate_even_size
 
 
 def _discover_chromium_executable() -> pathlib.Path | None:
-    search_roots = (
+    roots: list[pathlib.Path] = [
         pathlib.Path.home() / "Library" / "Caches" / "ms-playwright",
         pathlib.Path.home() / ".cache" / "ms-playwright",
-    )
+    ]
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        roots.append(pathlib.Path(local_app_data) / "ms-playwright")
     patterns = (
         "chromium_headless_shell-*/chrome-headless-shell-*/chrome-headless-shell",
+        "chromium_headless_shell-*/chrome-win/headless_shell.exe",
         "chromium-*/chrome-mac*/Chromium.app/Contents/MacOS/Chromium",
         "chromium-*/chrome-linux/chrome",
+        "chromium-*/chrome-win/chrome.exe",
     )
-    for root in search_roots:
+    for root in roots:
         if not root.exists():
             continue
         for pat in patterns:
@@ -353,6 +360,57 @@ def audit_html_frames(
     }
 
 
+def _alpha_encode_args(alpha_codec: str, crf: int) -> tuple[list[str], str]:
+    """Return FFmpeg encode arguments and default file suffix for transparent alpha output."""
+    if alpha_codec == "vp9":
+        return (
+            [
+                "-c:v", "libvpx-vp9",
+                "-pix_fmt", "yuva420p",
+                "-auto-alt-ref", "0",
+                "-b:v", "0",
+                "-crf", str(crf),
+            ],
+            ".webm",
+        )
+    if alpha_codec == "qtrle":
+        return (["-c:v", "qtrle", "-pix_fmt", "argb"], ".mov")
+    if alpha_codec == "ffv1":
+        return (["-c:v", "ffv1", "-level", "3", "-pix_fmt", "yuva420p"], ".mkv")
+    raise InputInvalidError(
+        f"Unsupported alpha_codec {alpha_codec!r}; expected one of 'vp9', 'qtrle', 'ffv1'"
+    )
+
+
+def _render_html_shard_worker(task: dict[str, Any]) -> str:
+    """Top-level picklable worker for multi-process sharded render_html_frames (Windows/macOS/Linux safe)."""
+    res = render_html_frames(
+        task["html_source"],
+        task["output_path"],
+        width=task["width"],
+        height=task["height"],
+        fps=task["fps"],
+        duration_frames=task["duration_frames"],
+        start_frame=task["start_frame"],
+        end_frame=task["end_frame"],
+        props=task["props"],
+        transparent=task["transparent"],
+        alpha_codec=task["alpha_codec"],
+        encoder=task["encoder"],
+        webgl=task["webgl"],
+        webgl_backend=task["webgl_backend"],
+        block_external_requests=task["block_external_requests"],
+        allowed_local_roots=task["allowed_local_roots"],
+        browser_executable_path=task["browser_executable_path"],
+        crf=task["crf"],
+        preset=task["preset"],
+        workers=1,
+        timeout_seconds=task["timeout_seconds"],
+        ffmpeg_bin=task["ffmpeg_bin"],
+    )
+    return str(res)
+
+
 def render_html_frames(
     html_source: str | pathlib.Path,
     output_path: str | pathlib.Path,
@@ -365,6 +423,8 @@ def render_html_frames(
     end_frame: int | None = None,
     props: dict[str, Any] | None = None,
     transparent: bool = False,
+    alpha_codec: Literal["vp9", "qtrle", "ffv1"] = "vp9",
+    encoder: Literal["auto", "nvenc", "videotoolbox", "qsv", "vaapi", "cpu"] = "cpu",
     webgl: bool = False,
     webgl_backend: Literal["auto", "swiftshader", "hardware"] = "auto",
     block_external_requests: bool = True,
@@ -372,6 +432,7 @@ def render_html_frames(
     browser_executable_path: str | pathlib.Path | None = None,
     crf: int = 18,
     preset: str = "medium",
+    workers: int = 1,
     timeout_seconds: float = 300.0,
     ffmpeg_bin: str = "ffmpeg",
 ) -> pathlib.Path:
@@ -379,17 +440,114 @@ def render_html_frames(
 
     前端页面只需可选暴露 ``window.seekFrame(frame, fps, props)``（支持 async）；
     区间渲染时始终传入全局帧号 ``range(start_frame, end_frame)`` 以保证局部重渲与分片并行相位一致。
+    - ``encoder``：不透明视频编码后端（``"cpu"`` / ``"auto"`` / ``"nvenc"`` / ``"videotoolbox"`` / ``"qsv"`` / ``"vaapi"``）。
+    - ``alpha_codec``：透明通道编码器（``"vp9"`` 默认网页交付；``"qtrle"`` / ``"ffv1"`` 极速数学无损中间层）。
+    - ``workers``：并发 Chromium 分片进程数（``>1`` 时自动按帧切片并发渲染并 ``-c copy`` 无损拼合）。
     """
     ff = _require_bin(ffmpeg_bin)
     _validate_even_size(width, height)
     if fps <= 0 or duration_frames <= 0:
         raise InputInvalidError("fps and duration_frames must be positive integers")
+    if workers <= 0:
+        raise InputInvalidError("workers must be a positive integer")
 
     resolved_end = duration_frames if end_frame is None else end_frame
     if start_frame < 0 or resolved_end <= start_frame or resolved_end > duration_frames:
         raise InputInvalidError(
             f"Invalid frame range [{start_frame}, {resolved_end}) for duration_frames={duration_frames}"
         )
+
+    out = pathlib.Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if transparent:
+        encode_args, default_ext = _alpha_encode_args(alpha_codec, crf)
+    else:
+        encode_args = [
+            *build_video_encode_args(
+                encoder=encoder,
+                crf=crf,
+                preset=preset,
+                pix_fmt="yuv420p",
+                color_bt709=True,
+                ffmpeg_bin=ff,
+            ),
+            "-movflags", "+faststart",
+        ]
+        default_ext = ".mp4"
+
+    # Multi-process sharded rendering path (lossless -c copy concat)
+    span = resolved_end - start_frame
+    if workers > 1 and span >= 2:
+        n_shards = min(workers, span)
+        shard_ext = out.suffix or default_ext
+        with tempfile.TemporaryDirectory(prefix=".html_shards_", dir=str(out.parent)) as shard_dir_str:
+            shard_dir = pathlib.Path(shard_dir_str)
+            tasks: list[dict[str, Any]] = []
+            base_chunk, rem = divmod(span, n_shards)
+            cursor = start_frame
+            for idx in range(n_shards):
+                length = base_chunk + (1 if idx < rem else 0)
+                s_end = cursor + length
+                shard_path = shard_dir / f"shard_{idx:03d}{shard_ext}"
+                tasks.append(
+                    {
+                        "html_source": str(html_source) if isinstance(html_source, pathlib.Path) else html_source,
+                        "output_path": str(shard_path),
+                        "width": width,
+                        "height": height,
+                        "fps": fps,
+                        "duration_frames": duration_frames,
+                        "start_frame": cursor,
+                        "end_frame": s_end,
+                        "props": props,
+                        "transparent": transparent,
+                        "alpha_codec": alpha_codec,
+                        "encoder": encoder,
+                        "webgl": webgl,
+                        "webgl_backend": webgl_backend,
+                        "block_external_requests": block_external_requests,
+                        "allowed_local_roots": [str(r) for r in allowed_local_roots],
+                        "browser_executable_path": (
+                            str(browser_executable_path) if browser_executable_path is not None else None
+                        ),
+                        "crf": crf,
+                        "preset": preset,
+                        "timeout_seconds": timeout_seconds,
+                        "ffmpeg_bin": ff,
+                    }
+                )
+                cursor = s_end
+
+            with ProcessPoolExecutor(max_workers=n_shards) as pool:
+                shard_paths = list(pool.map(_render_html_shard_worker, tasks))
+
+            concat_list = shard_dir / "concat.txt"
+            lines = []
+            for sp in shard_paths:
+                escaped = str(pathlib.Path(sp).resolve()).replace("\\", "/").replace("'", "'\\''")
+                lines.append(f"file '{escaped}'")
+            concat_list.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            tmp = _atomic_tmp_path(out, suffix=shard_ext)
+            try:
+                concat_cmd = [
+                    ff, "-y", "-v", "error",
+                    "-f", "concat", "-safe", "0",
+                    "-i", str(concat_list),
+                    "-c", "copy",
+                ]
+                if not transparent and shard_ext.lower() == ".mp4":
+                    concat_cmd.extend(["-movflags", "+faststart"])
+                concat_cmd.append(str(tmp))
+                proc = subprocess.run(concat_cmd, capture_output=True, timeout=timeout_seconds, check=False)
+                if proc.returncode != 0:
+                    err_msg = (proc.stderr or b"").decode("utf-8", errors="replace").strip()[-600:]
+                    raise ContractViolationError(f"render_html_frames shard concat failed: {err_msg}")
+                os.replace(tmp, out)
+                return out
+            finally:
+                if tmp.exists():
+                    tmp.unlink(missing_ok=True)
 
     try:
         from playwright.sync_api import sync_playwright
@@ -399,31 +557,10 @@ def render_html_frames(
         ) from exc
 
     page_url, raw_html, implicit_roots = _resolve_html_source(html_source)
-    out = pathlib.Path(output_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    default_ext = ".webm" if transparent else ".mp4"
     tmp = _atomic_tmp_path(out, suffix=out.suffix or default_ext)
     props_payload = props or {}
     timeout_ms = int(timeout_seconds * 1000)
     launch_args = _build_webgl_args(webgl, webgl_backend)
-
-    if transparent:
-        encode_args = [
-            "-c:v", "libvpx-vp9",
-            "-pix_fmt", "yuva420p",
-            "-auto-alt-ref", "0",
-            "-b:v", "0",
-            "-crf", str(crf),
-        ]
-    else:
-        encode_args = [
-            "-c:v", "libx264",
-            "-pix_fmt", "yuv420p",
-            "-color_range", "tv",
-            "-crf", str(crf),
-            "-preset", preset,
-            "-movflags", "+faststart",
-        ]
 
     cmd = [
         ff, "-y", "-v", "error",

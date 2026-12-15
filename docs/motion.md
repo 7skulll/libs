@@ -28,12 +28,12 @@
 
 ## 电影级视觉合成
 
-均依赖系统 `ffmpeg`（部分依赖 `ffprobe`），采用同目录临时文件原子替换落盘：
+均依赖系统 `ffmpeg`（部分依赖 `ffprobe`），采用同目录临时文件原子替换落盘，并统一支持可选 `encoder="cpu" | "auto" | "nvenc" | "videotoolbox" | "qsv" | "vaapi"`（默认 `"cpu"`，传 `"auto"` 自动调用 `libs.media_kit.detect_hw_encoders()` 优选 NVIDIA NVENC / Apple VideoToolbox / Intel QSV / VAAPI 硬件编码）：
 
-- `render_motion_image_clip(image_path, output_path, *, duration_sec, width, height, fps=30, motion="zoom_in", start_scale=1.0, end_scale=1.12, focus=(0.5, 0.5), pan_end_focus=None, ...)` 为静图施加 2x 超采样平滑 Ken Burns 运镜（`zoom_in` / `zoom_out` / `pan` / `static`），消除 PPT 死图感。
-- `concatenate_with_transitions(inputs, output_path, *, width, height, fps=30, transition="fade", transition_sec=0.5, transitions=None, fit_mode="cover", audio_mode="drop", ...)` 基于 `compile_timeline` 执行 FFmpeg `xfade` 与可选 `acrossfade` 转场拼接。
-- `overlay_visual_layer(base_video_path, overlay_path, output_path, *, start_sec=0.0, end_sec=None, x="(W-w)/2", y="(H-h)/2", scale_width=None, scale_height=None, opacity=1.0, fade_in_sec=0.0, fade_out_sec=0.0, overlay_is_still=False, ...)` 将透明通道动效视频、PNG 贴纸或画中画按指定时空区间与淡入淡出叠合到主视频。
-- `apply_color_grade(video_path, output_path, *, lut_path=None, brightness=0.0, contrast=1.0, saturation=1.0, gamma=1.0, vignette=0.0, grain=0.0, ...)` 应用 `.cube` 3D LUT、色度微调、暗角与胶片颗粒，并统一输出 `bt709` 色彩空间。
+- `render_motion_image_clip(image_path, output_path, *, duration_sec, width, height, fps=30, motion="zoom_in", start_scale=1.0, end_scale=1.12, focus=(0.5, 0.5), pan_end_focus=None, encoder="cpu", ...)` 为静图施加 2x 超采样平滑 Ken Burns 运镜（`zoom_in` / `zoom_out` / `pan` / `static`），消除 PPT 死图感。
+- `concatenate_with_transitions(inputs, output_path, *, width, height, fps=30, transition="fade", transition_sec=0.5, transitions=None, fit_mode="cover", audio_mode="drop", encoder="cpu", ...)` 基于 `compile_timeline` 执行 FFmpeg `xfade` 与可选 `acrossfade` 转场拼接。
+- `overlay_visual_layer(base_video_path, overlay_path, output_path, *, start_sec=0.0, end_sec=None, x="(W-w)/2", y="(H-h)/2", scale_width=None, scale_height=None, opacity=1.0, fade_in_sec=0.0, fade_out_sec=0.0, overlay_is_still=False, encoder="cpu", ...)` 将透明通道动效视频（`.webm` VP9 / `.mov` QuickTime RLE / `.mkv` FFV1）、PNG 贴纸或画中画按指定时空区间与淡入淡出叠合到主视频。
+- `apply_color_grade(video_path, output_path, *, lut_path=None, brightness=0.0, contrast=1.0, saturation=1.0, gamma=1.0, vignette=0.0, grain=0.0, encoder="cpu", ...)` 应用 `.cube` 3D LUT、色度微调、暗角与胶片颗粒，并统一输出 `bt709` 色彩空间。
 
 ## 2D 虚拟摄像机纯计算原语
 
@@ -57,9 +57,9 @@
 
 ## 确定性 HTML/SVG 逐帧渲染、静帧直出与 DOM 硬检
 
-- `render_html_frames(html_source, output_path, *, width, height, fps=30, duration_frames, start_frame=0, end_frame=None, props=None, transparent=False, webgl=False, webgl_backend="auto", block_external_requests=True, allowed_local_roots=(), browser_executable_path=None, crf=18, preset="medium", timeout_seconds=300.0, ffmpeg_bin="ffmpeg") -> pathlib.Path`
-  - 启动无头 Chromium 逐帧调用 `window.seekFrame(frame, fps, props)`（支持 `async`）并管道直喂 FFmpeg；支持区间渲染 `[start_frame, end_frame)`（始终传入全局帧号保持相位一致）、默认开启网络沙箱阻断外网与未授权本地文件访问、支持 `preset` 与 `webgl_backend`（`"auto" | "swiftshader" | "hardware"`）及本机 Chromium 自动发现。
-  - `transparent=False` 输出标准 H.264 MP4（`yuv420p`）；`transparent=True` 输出带 Alpha 透明通道的 VP9 WebM（`yuva420p`），可直接传给 `overlay_visual_layer` 叠合到主视频。
+- `render_html_frames(html_source, output_path, *, width, height, fps=30, duration_frames, start_frame=0, end_frame=None, props=None, transparent=False, alpha_codec="vp9", encoder="cpu", webgl=False, webgl_backend="auto", block_external_requests=True, allowed_local_roots=(), browser_executable_path=None, crf=18, preset="medium", workers=1, timeout_seconds=300.0, ffmpeg_bin="ffmpeg") -> pathlib.Path`
+  - 启动无头 Chromium 逐帧调用 `window.seekFrame(frame, fps, props)`（支持 `async`）并管道直喂 FFmpeg；支持区间渲染 `[start_frame, end_frame)`（始终传入全局帧号保持相位一致）、多进程分片并行 `workers > 1`（`ProcessPoolExecutor` + FFmpeg `-c copy` 无损拼合）、默认开启网络沙箱阻断外网与未授权本地文件访问、支持 `encoder` 硬件加速、`webgl_backend`（`"auto" | "swiftshader" | "hardware"`）及 macOS/Linux/Windows 本机 Chromium 自动发现。
+  - `transparent=False` 输出标准 H.264 MP4（`yuv420p` + `bt709`）；`transparent=True` 支持 `alpha_codec="vp9"`（默认 `.webm` 网页交付）、`alpha_codec="qtrle"`（`.mov` QuickTime RLE 数学无损极速透明中间层）与 `alpha_codec="ffv1"`（`.mkv` ISO/RFC 9043 归档无损透明层），均可直接传给 `overlay_visual_layer` 叠合到主视频。
   - 缺 `playwright` 抛 `SourceUnavailableError`，超时抛 `BudgetExceededError`。
 - `render_html_still(html_source, output_path, *, frame=0, width=1280, height=720, fps=30, props=None, transparent=False, block_external_requests=True, allowed_local_roots=(), browser_executable_path=None, timeout_seconds=60.0) -> pathlib.Path`
   - 单帧直出 PNG（原子落盘，不启动 FFmpeg），专供 Layer 1 版式静帧预演与封面导出。

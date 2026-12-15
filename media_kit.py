@@ -2548,3 +2548,220 @@ def find_audio_offset(
         "peak_correlation": round(float(corr[peak_idx]), 4),
         "sample_rate": sample_rate,
     }
+
+
+# ---------------------------------------------------------------------------
+# Hardware Video Encoder Detection & Unified FFmpeg Encode Arguments
+# ---------------------------------------------------------------------------
+
+_HW_ENCODER_CACHE: dict[tuple[str, bool], dict[str, Any]] = {}
+
+_HW_BACKEND_CANDIDATES: tuple[tuple[str, str], ...] = (
+    ("nvenc", "h264_nvenc"),
+    ("videotoolbox", "h264_videotoolbox"),
+    ("qsv", "h264_qsv"),
+    ("vaapi", "h264_vaapi"),
+    ("cpu", "libx264"),
+)
+
+_NVENC_PRESET_MAP: dict[str, str] = {
+    "ultrafast": "p1",
+    "superfast": "p2",
+    "veryfast": "p3",
+    "faster": "p4",
+    "fast": "p4",
+    "medium": "p5",
+    "slow": "p6",
+    "slower": "p7",
+    "veryslow": "p7",
+}
+
+
+def _smoke_test_encoder(ffmpeg_path: str, codec: str, timeout_seconds: float = 8.0) -> bool:
+    """Run a 1-frame 64x64 null-mux smoke test to verify real hardware encoder availability."""
+    cmd = [
+        ffmpeg_path,
+        "-y",
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=black:s=64x64:d=0.04:r=25",
+        "-frames:v",
+        "1",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:v",
+        codec,
+        "-f",
+        "null",
+        "-",
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=timeout_seconds, check=False)
+        return proc.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def detect_hw_encoders(
+    ffmpeg_bin: str = "ffmpeg",
+    *,
+    probe_hardware: bool = True,
+    refresh: bool = False,
+) -> dict[str, Any]:
+    """探测本机 FFmpeg 实际可用的 GPU/CPU H.264 硬件编码器（进程内缓存）。
+
+    输入：``ffmpeg_bin``（默认 ``"ffmpeg"``），``probe_hardware=True`` 时对已编译的硬件编码器执行
+    1 帧 64×64 真机冒烟测试以排除“编译存在但无对应显卡”的误判。
+    输出：``{ffmpeg_bin, available, preferred_h264, preferred_backend, has_gpu, backends}``。
+    """
+    resolved = shutil.which(ffmpeg_bin)
+    if not resolved:
+        raise SourceUnavailableError(f"FFmpeg binary not found: {ffmpeg_bin}")
+
+    cache_key_tuple = (resolved, bool(probe_hardware))
+    if not refresh and cache_key_tuple in _HW_ENCODER_CACHE:
+        cached = _HW_ENCODER_CACHE[cache_key_tuple]
+        return {
+            **cached,
+            "available": list(cached["available"]),
+            "backends": dict(cached["backends"]),
+        }
+
+    try:
+        enc_proc = subprocess.run(
+            [resolved, "-hide_banner", "-encoders"],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise SourceUnavailableError(f"Failed to query FFmpeg encoders: {exc}") from exc
+
+    encoder_text = enc_proc.stdout or ""
+    backends: dict[str, bool] = {}
+    available: list[str] = []
+
+    for backend, codec in _HW_BACKEND_CANDIDATES:
+        compiled = re.search(rf"\b{re.escape(codec)}\b", encoder_text) is not None
+        if not compiled:
+            backends[backend] = False
+            continue
+        if backend == "cpu":
+            ok = True
+        elif probe_hardware:
+            ok = _smoke_test_encoder(resolved, codec)
+        else:
+            ok = True
+        backends[backend] = ok
+        if ok:
+            available.append(codec)
+
+    preferred_backend = "cpu"
+    preferred_h264 = "libx264"
+    for backend, codec in _HW_BACKEND_CANDIDATES:
+        if backends.get(backend):
+            preferred_backend = backend
+            preferred_h264 = codec
+            break
+
+    result: dict[str, Any] = {
+        "ffmpeg_bin": resolved,
+        "available": available,
+        "preferred_h264": preferred_h264,
+        "preferred_backend": preferred_backend,
+        "has_gpu": preferred_backend != "cpu",
+        "backends": backends,
+    }
+    _HW_ENCODER_CACHE[cache_key_tuple] = result
+    return {
+        **result,
+        "available": list(available),
+        "backends": dict(backends),
+    }
+
+
+def build_video_encode_args(
+    *,
+    encoder: str = "cpu",
+    crf: int = 20,
+    preset: str = "medium",
+    pix_fmt: str = "yuv420p",
+    color_bt709: bool = False,
+    ffmpeg_bin: str = "ffmpeg",
+) -> list[str]:
+    """根据目标硬件后端与统一画质参数生成权威 FFmpeg H.264 编码参数列表。
+
+    支持 ``encoder`` 取值：``"cpu"``（默认 ``libx264``）、``"auto"``（按 ``detect_hw_encoders``
+    自动优选 NVENC > VideoToolbox > QSV > VAAPI > CPU）、或显式指定 ``"nvenc"`` / ``"videotoolbox"`` /
+    ``"qsv"`` / ``"vaapi"``。显式指定不可用硬件后端时抛出 ``SourceUnavailableError``。
+    """
+    valid_encoders = {"auto", "cpu", "nvenc", "videotoolbox", "qsv", "vaapi"}
+    if encoder not in valid_encoders:
+        raise InputInvalidError(f"Unsupported encoder {encoder!r}; expected one of {sorted(valid_encoders)}")
+    if not (0 <= crf <= 51):
+        raise InputInvalidError(f"crf must be in [0, 51], got {crf}")
+
+    resolved_backend = encoder
+    if encoder == "auto":
+        hw = detect_hw_encoders(ffmpeg_bin=ffmpeg_bin, probe_hardware=True)
+        resolved_backend = str(hw["preferred_backend"])
+    elif encoder != "cpu":
+        hw = detect_hw_encoders(ffmpeg_bin=ffmpeg_bin, probe_hardware=True)
+        if not hw["backends"].get(encoder, False):
+            raise SourceUnavailableError(
+                f"Requested hardware encoder '{encoder}' is unavailable on this machine "
+                f"(available: {hw['available']})"
+            )
+
+    args: list[str]
+    if resolved_backend == "nvenc":
+        nv_preset = _NVENC_PRESET_MAP.get(preset, "p5")
+        args = [
+            "-c:v", "h264_nvenc",
+            "-preset", nv_preset,
+            "-rc", "vbr",
+            "-cq", str(crf),
+            "-b:v", "0",
+            "-pix_fmt", pix_fmt,
+        ]
+    elif resolved_backend == "videotoolbox":
+        # Map x264 CRF (0..51, lower=better) to VideoToolbox q:v (1..100, higher=better)
+        vt_q = max(20, min(95, int(round(100 - crf * 1.6))))
+        args = [
+            "-c:v", "h264_videotoolbox",
+            "-q:v", str(vt_q),
+            "-pix_fmt", pix_fmt,
+        ]
+    elif resolved_backend == "qsv":
+        args = [
+            "-c:v", "h264_qsv",
+            "-global_quality", str(crf),
+            "-preset", preset,
+            "-pix_fmt", pix_fmt,
+        ]
+    elif resolved_backend == "vaapi":
+        args = [
+            "-c:v", "h264_vaapi",
+            "-qp", str(crf),
+            "-pix_fmt", pix_fmt,
+        ]
+    else:
+        args = [
+            "-c:v", "libx264",
+            "-pix_fmt", pix_fmt,
+            "-crf", str(crf),
+            "-preset", preset,
+        ]
+
+    if color_bt709:
+        args.extend([
+            "-color_range", "tv",
+            "-colorspace", "bt709",
+            "-color_primaries", "bt709",
+            "-color_trc", "bt709",
+        ])
+    return args
