@@ -60,6 +60,15 @@ def _build_webgl_args(
     if webgl_backend == "swiftshader":
         return ["--enable-webgl", "--ignore-gpu-blocklist", "--enable-unsafe-swiftshader"]
     if webgl_backend == "hardware":
+        if sys.platform == "win32":
+            # Headless Chromium on Windows falls back to SwiftShader unless ANGLE/D3D11 is forced.
+            return [
+                "--enable-webgl",
+                "--enable-gpu",
+                "--ignore-gpu-blocklist",
+                "--use-angle=d3d11",
+                "--enable-gpu-rasterization",
+            ]
         return ["--enable-webgl", "--ignore-gpu-blocklist"]
     # auto: prefer hardware on macOS, allow swiftshader fallback on headless Linux
     if sys.platform == "darwin":
@@ -90,6 +99,18 @@ def _launch_chromium(
         return pw.chromium.launch(**kwargs)
 
 
+def _file_url_to_path(url: str) -> pathlib.Path:
+    """Convert a file:// URL to a resolved local path (handles Windows drive letters and UNC hosts)."""
+    parsed = urlparse(url)
+    raw_path = unquote(parsed.path)
+    if parsed.netloc and parsed.netloc not in ("", "localhost"):
+        raw_path = f"//{parsed.netloc}{raw_path}"
+    elif sys.platform == "win32" and len(raw_path) >= 3 and raw_path[0] == "/" and raw_path[2] == ":":
+        # file:///C:/foo -> urlparse().path == "/C:/foo"; strip the leading slash for WindowsPath.
+        raw_path = raw_path[1:]
+    return pathlib.Path(raw_path).resolve()
+
+
 def _install_sandbox_route(
     page: Any,
     *,
@@ -103,8 +124,7 @@ def _install_sandbox_route(
             route.continue_()
             return
         if url.startswith("file://") and resolved_roots:
-            parsed = urlparse(url)
-            target = pathlib.Path(unquote(parsed.path)).resolve()
+            target = _file_url_to_path(url)
             for root in resolved_roots:
                 try:
                     target.relative_to(root)
@@ -594,7 +614,11 @@ def render_html_frames(
                         for frame_idx in range(start_frame, resolved_end):
                             _seek_frame(page, frame_idx, fps, props_payload)
                             png_bytes = page.screenshot(type="png", omit_background=transparent)
-                            proc.stdin.write(png_bytes)
+                            try:
+                                proc.stdin.write(png_bytes)
+                            except (BrokenPipeError, OSError):
+                                # ffmpeg exited early; stop feeding and surface its stderr below.
+                                break
                     finally:
                         browser.close()
             finally:

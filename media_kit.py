@@ -1491,6 +1491,61 @@ def _video_fit_filter(width: int, height: int, fps: int, fit_mode: str) -> str:
     return f"{geom},setsar=1,fps={fps},format=yuv420p"
 
 
+def _stream_copy_compatible(
+    inputs: Sequence[pathlib.Path],
+    *,
+    width: int,
+    height: int,
+    fps: int,
+    timeout_seconds: float,
+    ffprobe_bin: str,
+) -> bool:
+    """Return True when every clip already matches canvas, fps, pix_fmt and H.264 for -c copy concat."""
+    for src in inputs:
+        try:
+            probe = probe_media(src, timeout_seconds=min(30.0, timeout_seconds), ffprobe_bin=ffprobe_bin)
+        except (InputInvalidError, SourceUnavailableError, BudgetExceededError):
+            return False
+        if (
+            probe.get("video_codec") != "h264"
+            or int(probe.get("width") or 0) != width
+            or int(probe.get("height") or 0) != height
+            or probe.get("pix_fmt") != "yuv420p"
+            or abs(float(probe.get("fps") or 0.0) - float(fps)) > 0.01
+        ):
+            return False
+    return True
+
+
+def _try_stream_copy_concat(
+    inputs: Sequence[pathlib.Path],
+    output_path: pathlib.Path | str,
+    *,
+    timeout_seconds: float,
+    ffmpeg_bin: str,
+) -> bool:
+    """Try lossless concat-demuxer stream copy; return False (without raising) when ffmpeg refuses."""
+    lines: list[str] = []
+    for src in inputs:
+        escaped = str(src.resolve()).replace("\\", "/").replace("'", "'\\''")
+        lines.append(f"file '{escaped}'")
+    with tempfile.TemporaryDirectory(prefix="concat_copy_") as td:
+        list_file = pathlib.Path(td) / "concat.txt"
+        list_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        args = [
+            "-f", "concat", "-safe", "0",
+            "-i", str(list_file),
+            "-an", "-map_metadata", "-1",
+            "-c", "copy", "-movflags", "+faststart",
+            "-f", "mp4",
+        ]
+        try:
+            _export_media(args, output_path, timeout_seconds=timeout_seconds, ffmpeg_bin=ffmpeg_bin)
+            return True
+        except (ContractViolationError, InputInvalidError, SourceUnavailableError, BudgetExceededError):
+            return False
+
+
 def concatenate_videos(
     inputs: Sequence[pathlib.Path | str],
     output_path: pathlib.Path | str,
@@ -1504,6 +1559,8 @@ def concatenate_videos(
     channels: int = 2,
     crf: int = 20,
     preset: str = "medium",
+    encoder: str = "cpu",
+    copy_compatible: bool = False,
     timeout_seconds: float = 300.0,
     ffmpeg_bin: str = "ffmpeg",
     ffprobe_bin: str = "ffprobe",
@@ -1515,6 +1572,15 @@ def concatenate_videos(
       ``mix_audio_tracks`` 与 ``mux_video_audio`` 统一封装独立音轨。
     - ``audio_mode='keep'``：保留每段输入的第一条音轨并统一采样率与声道后同步拼接为 AAC；
       若部分片段不含音轨（如静图生成的无声片段），自动按该片段视频时长补齐静音以避免错位。
+
+    编码与无损快路径：
+    - ``encoder`` 支持 ``"cpu"``（默认 ``libx264``）、``"auto"``、``"nvenc"``、``"videotoolbox"``、
+      ``"qsv"``、``"vaapi"``，与 ``motion_kit`` 合成函数一致；不可用的显式硬件后端抛
+      ``SourceUnavailableError``，非法取值抛 ``InputInvalidError``。
+    - ``copy_compatible=True`` 且 ``audio_mode='drop'`` 时，若所有输入经 ``ffprobe`` 确认已经是
+      H.264 / ``yuv420p`` 且宽高、帧率与目标一致，则先尝试 concat demuxer 流复制（``-c copy``）
+      免重编码；不满足条件或 ffmpeg 复制失败时自动回退到重编码路径。流复制成功时忽略
+      ``crf`` / ``preset`` / ``encoder`` 的编码效果（但仍校验取值）；流复制检测依赖 ``ffprobe``。
     """
     if not inputs or isinstance(inputs, (str, bytes)):
         raise InputInvalidError("inputs must contain at least one video path")
@@ -1523,6 +1589,26 @@ def concatenate_videos(
         raise InputInvalidError("audio_mode must be 'drop' or 'keep'")
     if pathlib.Path(output_path).suffix.lower() != ".mp4":
         raise InputInvalidError("concatenate_videos output requires an .mp4 path")
+
+    v_args = build_video_encode_args(
+        encoder=encoder, crf=crf, preset=preset, pix_fmt="yuv420p", ffmpeg_bin=ffmpeg_bin
+    )
+    resolved_inputs = [_require_media_file(p) for p in inputs]
+    if copy_compatible and audio_mode == "drop":
+        if _stream_copy_compatible(
+            resolved_inputs,
+            width=width,
+            height=height,
+            fps=fps,
+            timeout_seconds=timeout_seconds,
+            ffprobe_bin=ffprobe_bin,
+        ) and _try_stream_copy_concat(
+            resolved_inputs,
+            output_path,
+            timeout_seconds=timeout_seconds,
+            ffmpeg_bin=ffmpeg_bin,
+        ):
+            return pathlib.Path(output_path).expanduser().absolute()
 
     vfilter = _video_fit_filter(width, height, fps, fit_mode)
     args: list[str] = []
@@ -1533,8 +1619,7 @@ def concatenate_videos(
     audio_fmt = _audio_format(sample_rate, channels) if audio_mode == "keep" else ""
     layout = "mono" if channels == 1 else "stereo"
 
-    for index, path in enumerate(inputs):
-        src = _require_media_file(path)
+    for index, src in enumerate(resolved_inputs):
         args += ["-i", str(src)]
         v_lbl = f"[v{index}]"
         filters.append(f"[{index}:v:0]{vfilter},setpts=PTS-STARTPTS{v_lbl}")
@@ -1562,7 +1647,7 @@ def concatenate_videos(
         args += [
             "-filter_complex", ";".join(filters),
             "-map", "[video]", "-map", "[audio]",
-            "-c:v", "libx264", "-preset", preset.strip(), "-crf", str(crf), "-pix_fmt", "yuv420p",
+            *v_args,
             "-c:a", "aac", "-b:a", "192k", "-ar", str(sample_rate), "-ac", str(channels),
             "-movflags", "+faststart", "-map_metadata", "-1", "-f", "mp4",
         ]
@@ -1571,7 +1656,7 @@ def concatenate_videos(
         args += [
             "-filter_complex", ";".join(filters),
             "-map", "[video]", "-an",
-            "-c:v", "libx264", "-preset", preset.strip(), "-crf", str(crf), "-pix_fmt", "yuv420p",
+            *v_args,
             "-movflags", "+faststart", "-map_metadata", "-1", "-f", "mp4",
         ]
 
@@ -2587,7 +2672,7 @@ def _smoke_test_encoder(ffmpeg_path: str, codec: str, timeout_seconds: float = 8
         "-f",
         "lavfi",
         "-i",
-        "color=black:s=64x64:d=0.04:r=25",
+        "color=black:s=256x256:d=0.04:r=25",
         "-frames:v",
         "1",
         "-pix_fmt",
@@ -2614,7 +2699,7 @@ def detect_hw_encoders(
     """探测本机 FFmpeg 实际可用的 GPU/CPU H.264 硬件编码器（进程内缓存）。
 
     输入：``ffmpeg_bin``（默认 ``"ffmpeg"``），``probe_hardware=True`` 时对已编译的硬件编码器执行
-    1 帧 64×64 真机冒烟测试以排除“编译存在但无对应显卡”的误判。
+    1 帧 256×256 真机冒烟测试以排除“编译存在但无对应显卡”的误判（64×64 低于 NVENC 最小帧尺寸）。
     输出：``{ffmpeg_bin, available, preferred_h264, preferred_backend, has_gpu, backends}``。
     """
     resolved = shutil.which(ffmpeg_bin)

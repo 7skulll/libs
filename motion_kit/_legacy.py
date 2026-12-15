@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 from itertools import zip_longest
 import json
@@ -1803,7 +1804,8 @@ def render_contact_sheet(
 ) -> dict[str, Any]:
     """将视频按指定时间点、局部区间 ``time_range=(start_sec, end_sec)`` 或全片均匀采样抽帧，拼成带时间码标注的网格图供 VLM Agent 审片（原子落盘）。
 
-    依赖系统 ``ffmpeg`` / ``ffprobe`` 与可选包 ``Pillow``。
+    依赖系统 ``ffmpeg`` / ``ffprobe`` 与可选包 ``Pillow``。各采样帧由最多 8 个并发
+    ``ffmpeg`` 子进程独立抽取，再按时间顺序组装，输出与逐帧串行版本一致。
     """
     ff = _require_bin(ffmpeg_bin)
     try:
@@ -1848,29 +1850,34 @@ def render_contact_sheet(
             step = dur / (count + 1)
             sample_ts = [round(step * (i + 1), 3) for i in range(count)]
 
+    def _extract_thumb(task: tuple[int, float]) -> tuple[float, Any]:
+        idx, ts = task
+        frame_p = td_path / f"f_{idx:03d}.png"
+        cmd = [
+            ff,
+            "-y",
+            "-v",
+            "error",
+            "-ss",
+            f"{ts:.3f}",
+            "-i",
+            str(v_in),
+            "-frames:v",
+            "1",
+            "-vf",
+            f"scale={thumb_width}:-2",
+            str(frame_p),
+        ]
+        _run_subprocess(cmd, timeout_seconds=timeout_seconds, stage="render_contact_sheet.extract")
+        with Image.open(frame_p) as im:
+            return ts, im.convert("RGB").copy()
+
     thumbs: list[tuple[float, Any]] = []
     with tempfile.TemporaryDirectory(prefix="contact_sheet_") as td:
         td_path = pathlib.Path(td)
-        for idx, ts in enumerate(sample_ts):
-            frame_p = td_path / f"f_{idx:03d}.png"
-            cmd = [
-                ff,
-                "-y",
-                "-v",
-                "error",
-                "-ss",
-                f"{ts:.3f}",
-                "-i",
-                str(v_in),
-                "-frames:v",
-                "1",
-                "-vf",
-                f"scale={thumb_width}:-2",
-                str(frame_p),
-            ]
-            _run_subprocess(cmd, timeout_seconds=timeout_seconds, stage="render_contact_sheet.extract")
-            with Image.open(frame_p) as im:
-                thumbs.append((ts, im.convert("RGB")))
+        # Extract independent sample frames concurrently (up to 8 ffmpeg processes); map keeps order.
+        with ThreadPoolExecutor(max_workers=min(8, max(1, len(sample_ts)))) as pool:
+            thumbs = list(pool.map(_extract_thumb, enumerate(sample_ts)))
 
     cell_w, cell_h = thumbs[0][1].size
     pad = 8

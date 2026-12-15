@@ -58,7 +58,7 @@
 ## 确定性 HTML/SVG 逐帧渲染、静帧直出与 DOM 硬检
 
 - `render_html_frames(html_source, output_path, *, width, height, fps=30, duration_frames, start_frame=0, end_frame=None, props=None, transparent=False, alpha_codec="vp9", encoder="cpu", webgl=False, webgl_backend="auto", block_external_requests=True, allowed_local_roots=(), browser_executable_path=None, crf=18, preset="medium", workers=1, timeout_seconds=300.0, ffmpeg_bin="ffmpeg") -> pathlib.Path`
-  - 启动无头 Chromium 逐帧调用 `window.seekFrame(frame, fps, props)`（支持 `async`）并管道直喂 FFmpeg；支持区间渲染 `[start_frame, end_frame)`（始终传入全局帧号保持相位一致）、多进程分片并行 `workers > 1`（`ProcessPoolExecutor` + FFmpeg `-c copy` 无损拼合）、默认开启网络沙箱阻断外网与未授权本地文件访问、支持 `encoder` 硬件加速、`webgl_backend`（`"auto" | "swiftshader" | "hardware"`）及 macOS/Linux/Windows 本机 Chromium 自动发现。
+  - 启动无头 Chromium 逐帧调用 `window.seekFrame(frame, fps, props)`（支持 `async`）并管道直喂 FFmpeg；支持区间渲染 `[start_frame, end_frame)`（始终传入全局帧号保持相位一致）、多进程分片并行 `workers > 1`（`ProcessPoolExecutor` + FFmpeg `-c copy` 无损拼合）、默认开启网络沙箱阻断外网与未授权本地文件访问（`file://` 本地导航按授权根目录放行，兼容 Windows 盘符与 UNC 路径）、支持 `encoder` 硬件加速、`webgl_backend`（`"auto" | "swiftshader" | "hardware"`，Windows 下 `"hardware"` 强制 ANGLE/D3D11 使用本机 GPU 合成与光栅化）及 macOS/Linux/Windows 本机 Chromium 自动发现。FFmpeg 在渲染中途提前退出时抛 `ContractViolationError` 并附带其 stderr 片段。
   - `transparent=False` 输出标准 H.264 MP4（`yuv420p` + `bt709`）；`transparent=True` 支持 `alpha_codec="vp9"`（默认 `.webm` 网页交付）、`alpha_codec="qtrle"`（`.mov` QuickTime RLE 数学无损极速透明中间层）与 `alpha_codec="ffv1"`（`.mkv` ISO/RFC 9043 归档无损透明层），均可直接传给 `overlay_visual_layer` 叠合到主视频。
   - 缺 `playwright` 抛 `SourceUnavailableError`，超时抛 `BudgetExceededError`。
 - `render_html_still(html_source, output_path, *, frame=0, width=1280, height=720, fps=30, props=None, transparent=False, block_external_requests=True, allowed_local_roots=(), browser_executable_path=None, timeout_seconds=60.0) -> pathlib.Path`
@@ -69,7 +69,7 @@
 ## Agent 视觉审片网格图
 
 - `render_contact_sheet(video_path, output_path, *, cols=4, rows=3, thumb_width=320, timestamps=None, time_range=None, annotate=True, timeout_seconds=120.0, ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe") -> dict`
-  - 按均匀时间、局部区间 `time_range=(start_sec, end_sec)` 或指定时间戳抽帧，拼成带 `#序号` 与时间码标注的 PNG 网格图，便于 VLM Agent 一次看图检查排版溢出、黑帧与转场节奏。缺 Pillow 或 FFmpeg 抛 `SourceUnavailableError`。
+  - 按均匀时间、局部区间 `time_range=(start_sec, end_sec)` 或指定时间戳抽帧，拼成带 `#序号` 与时间码标注的 PNG 网格图，便于 VLM Agent 一次看图检查排版溢出、黑帧与转场节奏。各采样帧由最多 8 个并发 `ffmpeg` 子进程独立抽取后按时间顺序组装，输出与串行版本一致。缺 Pillow 或 FFmpeg 抛 `SourceUnavailableError`。
 
 ## 逐帧修订与动画回归
 
