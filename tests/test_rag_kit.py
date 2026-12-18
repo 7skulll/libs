@@ -7,6 +7,7 @@ from libs.core.errors import ContractViolationError, InputInvalidError
 from libs.document_kit import parse_document
 from libs.rag_kit import (
     Fragment,
+    check_quote_anchors,
     chunk_blocks,
     dedupe_candidates,
     diversify_candidates,
@@ -138,3 +139,130 @@ def test_grounded_answer_protocol():
     ref = render_grounded_answer(insuff, [{"citation_id": 1}])
     assert ref["answer_status"] == "insufficient_evidence"
     assert ref["sources"] == []
+
+
+def test_check_quote_anchors_explicit_and_context_disambiguation():
+    text = "第一章：仅限工作日生效。\n第二章：仅限工作日生效。例外条款见附录。"
+    snapshots = [
+        {"source_id": "policy", "version_digest": "v2", "text": text},
+    ]
+    second_start = text.rfind("仅限工作日生效。")
+    second_end = second_start + len("仅限工作日生效。")
+
+    citations = [
+        # Explicit span verified
+        {
+            "citation_id": "c1",
+            "source_id": "policy",
+            "version_digest": "v2",
+            "quote": "仅限工作日生效。",
+            "start": second_start,
+            "end": second_end,
+            "prefix": "第二章：",
+        },
+        # Ambiguous without context
+        {
+            "citation_id": "c2",
+            "source_id": "policy",
+            "version_digest": "v2",
+            "quote": "仅限工作日生效。",
+        },
+        # Disambiguated by suffix
+        {
+            "citation_id": "c3",
+            "source_id": "policy",
+            "version_digest": "v2",
+            "quote": "仅限工作日生效。",
+            "suffix": "例外条款",
+        },
+        # Version mismatch
+        {
+            "citation_id": "c4",
+            "source_id": "policy",
+            "version_digest": "v1",
+            "quote": "仅限工作日生效。",
+        },
+        # Missing snapshot
+        {
+            "citation_id": "c5",
+            "source_id": "other",
+            "version_digest": "v2",
+            "quote": "仅限工作日生效。",
+        },
+        # Missing quote in text
+        {
+            "citation_id": "c6",
+            "source_id": "policy",
+            "version_digest": "v2",
+            "quote": "全年无休",
+        },
+    ]
+
+    result = check_quote_anchors(snapshots, citations)
+    assert [r["citation_id"] for r in result["verified"]] == ["c1", "c3"]
+    assert result["verified"][0]["match_mode"] == "explicit_span"
+    assert result["verified"][1]["match_mode"] == "disambiguated_by_context"
+    assert result["verified"][1]["start"] == second_start
+    assert result["verified"][1]["end"] == second_end
+
+    assert [r["citation_id"] for r in result["ambiguous"]] == ["c2"]
+    assert len(result["ambiguous"][0]["candidate_spans"]) == 2
+    assert [r["citation_id"] for r in result["version_mismatch"]] == ["c4"]
+    assert result["version_mismatch"][0]["snapshot_version_digest"] == "v2"
+    assert [r["citation_id"] for r in result["unknown"]] == ["c5"]
+    assert [r["citation_id"] for r in result["missing"]] == ["c6"]
+    assert result["summary"]["all_verified"] is False
+
+
+def test_check_quote_anchors_coordinate_profiles_and_limits():
+    # '中' = 3 UTF-8 bytes, 1 UTF-16 unit; '🚀' = 4 UTF-8 bytes, 2 UTF-16 units
+    text = "中🚀AB"
+    snapshots = [{"source_id": "doc", "version_digest": "sha256:1", "text": text}]
+
+    # UTF-8 byte offsets: '中'(0..3), '🚀'(3..7), 'AB'(7..9)
+    utf8_res = check_quote_anchors(
+        snapshots,
+        [
+            {"citation_id": "ok", "source_id": "doc", "version_digest": "sha256:1", "quote": "AB", "start": 7, "end": 9},
+            {"citation_id": "bad_boundary", "source_id": "doc", "version_digest": "sha256:1", "quote": "中", "start": 1, "end": 3},
+            {"citation_id": "profile_mismatch", "source_id": "doc", "version_digest": "sha256:1", "quote": "AB", "coordinate_profile": "unicode_codepoint"},
+        ],
+        coordinate_profile="utf8_byte",
+    )
+    assert [r["citation_id"] for r in utf8_res["verified"]] == ["ok"]
+    assert utf8_res["missing"][0]["reason"] == "invalid_coordinate_boundary"
+    assert utf8_res["unknown"][0]["reason"] == "coordinate_profile_mismatch"
+
+    # UTF-16 code units: '中'(0..1), '🚀'(1..3), 'AB'(3..5)
+    utf16_res = check_quote_anchors(
+        snapshots,
+        [
+            {"citation_id": "ok16", "source_id": "doc", "version_digest": "sha256:1", "quote": "AB"},
+            {"citation_id": "bad_surrogate", "source_id": "doc", "version_digest": "sha256:1", "quote": "🚀", "start": 1, "end": 2},
+        ],
+        coordinate_profile="utf16_code_unit",
+    )
+    assert utf16_res["verified"][0]["start"] == 3
+    assert utf16_res["verified"][0]["end"] == 5
+    assert utf16_res["missing"][0]["reason"] == "invalid_coordinate_boundary"
+
+    # max_matches truncation
+    rep_res = check_quote_anchors(
+        [{"source_id": "r", "version_digest": "v1", "text": "a" * 10}],
+        [{"citation_id": "many", "source_id": "r", "version_digest": "v1", "quote": "a"}],
+        max_matches=3,
+    )
+    assert rep_res["ambiguous"][0]["reason"] == "match_limit_exceeded"
+    assert rep_res["ambiguous"][0]["truncated"] is True
+
+
+def test_check_quote_anchors_validation_errors():
+    snaps = [{"source_id": "s1", "version_digest": "v1", "text": "hello"}]
+    with pytest.raises(InputInvalidError):
+        check_quote_anchors(snaps, [], coordinate_profile="invalid")
+    with pytest.raises(InputInvalidError):
+        check_quote_anchors(snaps, [], max_matches=0)
+    with pytest.raises(InputInvalidError):
+        check_quote_anchors([snaps[0], snaps[0]], [])
+    with pytest.raises(InputInvalidError):
+        check_quote_anchors(snaps, [{"source_id": "s1", "version_digest": "v1", "quote": "he", "start": 0}])

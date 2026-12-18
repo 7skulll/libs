@@ -1910,10 +1910,219 @@ class ArtifactCheckpoints:
         return artifact, False
 
 
+EXTERNAL_EFFECT_STATES = frozenset({"completed", "retryable", "conflict", "unknown"})
+EXTERNAL_RECEIPT_STATUSES = frozenset({"completed", "failed", "not_executed", "in_progress", "unknown"})
+
+
+def _parse_optional_utc(value: Any, field: str) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return parse_datetime_to_utc(value, default_tz="UTC")
+    if isinstance(value, str):
+        return parse_as_of(value)
+    raise InputInvalidError(f"{field} must be an ISO-8601 string, datetime, or None, got: {value!r}")
+
+
+def reconcile_external_effect(
+    intent: Mapping[str, Any],
+    observations: Sequence[Mapping[str, Any]],
+    *,
+    dedupe_contract: Mapping[str, Any] | None = None,
+    as_of: str | datetime | None = None,
+) -> dict[str, Any]:
+    """在外部动作结果不明时，结合外部回执与幂等合约判定状态及是否可安全重试。
+
+    输入：
+        - ``intent``：待核验动作意图，必填 ``operation_key``、``target_scope``、``payload_digest``（均为非空字符串）。
+        - ``observations``：外部系统采集的回执序列，每项必填 ``receipt_id``、``operation_key``、
+          ``target_scope`` 与 ``status``（属于 ``EXTERNAL_RECEIPT_STATUSES``），可选 ``payload_digest`` 与 ``observed_at``。
+        - ``dedupe_contract``：可选接收方幂等合约，含 ``supported``（默认 ``True``）、``scope``、
+          ``expires_at``（半开语义 ``as_of < expires_at`` 有效）及 ``never_expires``（默认 ``False``）。
+        - ``as_of``：显式评估时刻（ISO-8601 字符串或 ``datetime``）；不读取系统时钟。
+    输出：
+        ``{"state", "reason", "receipt_ids", "reuse_same_key"}``：
+        - ``state`` 为 ``completed`` / ``retryable`` / ``conflict`` / ``unknown``；
+        - ``receipt_ids`` 为相关回执 ID 的升序去重列表；
+        - ``reuse_same_key`` 指示重试时是否必须或建议沿用原 ``operation_key``。
+    副作用：无（纯计算，不发起网络请求、不执行重试、不读取时钟、不修改输入）。
+    失败：输入结构、字段类型、枚举值或时间格式无效时抛 ``InputInvalidError``。
+    """
+    if not isinstance(intent, Mapping):
+        raise InputInvalidError("intent must be a mapping")
+    operation_key = _validate_non_empty_str(intent.get("operation_key"), "intent.operation_key")
+    target_scope = _validate_non_empty_str(intent.get("target_scope"), "intent.target_scope")
+    payload_digest = _validate_non_empty_str(intent.get("payload_digest"), "intent.payload_digest")
+
+    if isinstance(observations, (str, bytes)) or not isinstance(observations, Sequence):
+        raise InputInvalidError("observations must be a sequence of mappings")
+
+    as_of_dt = _parse_optional_utc(as_of, "as_of")
+
+    # 校验 dedupe_contract 结构
+    contract_supported = False
+    contract_scope: str | None = None
+    contract_expires_dt: datetime | None = None
+    contract_never_expires = False
+    if dedupe_contract is not None:
+        if not isinstance(dedupe_contract, Mapping):
+            raise InputInvalidError("dedupe_contract must be a mapping or None")
+        raw_supported = dedupe_contract.get("supported", True)
+        if not isinstance(raw_supported, bool):
+            raise InputInvalidError("dedupe_contract.supported must be a bool")
+        contract_supported = raw_supported
+        if contract_supported:
+            raw_scope = dedupe_contract.get("scope")
+            if raw_scope is not None:
+                contract_scope = _validate_non_empty_str(raw_scope, "dedupe_contract.scope")
+            raw_never = dedupe_contract.get("never_expires", False)
+            if not isinstance(raw_never, bool):
+                raise InputInvalidError("dedupe_contract.never_expires must be a bool")
+            contract_never_expires = raw_never
+            contract_expires_dt = _parse_optional_utc(
+                dedupe_contract.get("expires_at"), "dedupe_contract.expires_at"
+            )
+
+    def _evaluate_dedupe_contract() -> tuple[bool, str]:
+        if dedupe_contract is None:
+            return False, "no_dedupe_contract"
+        if not contract_supported:
+            return False, "dedupe_not_supported"
+        if contract_scope is None:
+            return False, "dedupe_scope_missing"
+        if contract_scope != target_scope:
+            return False, "dedupe_scope_mismatch"
+        if contract_never_expires:
+            return True, "protected_by_dedupe_contract"
+        if contract_expires_dt is None or as_of_dt is None:
+            return False, "dedupe_window_unknown"
+        if as_of_dt < contract_expires_dt:
+            return True, "protected_by_dedupe_contract"
+        return False, "dedupe_contract_expired"
+
+    relevant: list[dict[str, Any]] = []
+    seen_by_receipt_id: dict[str, tuple[str, str | None]] = {}
+    conflicting_duplicate_ids: set[str] = set()
+
+    for idx, obs in enumerate(observations):
+        if not isinstance(obs, Mapping):
+            raise InputInvalidError(f"observations[{idx}] must be a mapping")
+        receipt_id = _validate_non_empty_str(obs.get("receipt_id"), f"observations[{idx}].receipt_id")
+        obs_key = _validate_non_empty_str(obs.get("operation_key"), f"observations[{idx}].operation_key")
+        obs_scope = _validate_non_empty_str(obs.get("target_scope"), f"observations[{idx}].target_scope")
+        status = obs.get("status")
+        if not isinstance(status, str) or status not in EXTERNAL_RECEIPT_STATUSES:
+            raise InputInvalidError(
+                f"observations[{idx}].status must be one of {sorted(EXTERNAL_RECEIPT_STATUSES)}, got: {status!r}"
+            )
+        raw_digest = obs.get("payload_digest")
+        obs_digest: str | None = None
+        if raw_digest is not None:
+            obs_digest = _validate_non_empty_str(raw_digest, f"observations[{idx}].payload_digest")
+        _parse_optional_utc(obs.get("observed_at"), f"observations[{idx}].observed_at")
+
+        if obs_key != operation_key or obs_scope != target_scope:
+            continue
+
+        fingerprint = (status, obs_digest)
+        prev = seen_by_receipt_id.get(receipt_id)
+        if prev is not None:
+            if prev != fingerprint:
+                conflicting_duplicate_ids.add(receipt_id)
+            continue
+        seen_by_receipt_id[receipt_id] = fingerprint
+        relevant.append(
+            {
+                "receipt_id": receipt_id,
+                "status": status,
+                "payload_digest": obs_digest,
+            }
+        )
+
+    if conflicting_duplicate_ids:
+        return {
+            "state": "conflict",
+            "reason": "conflicting_duplicate_receipt",
+            "receipt_ids": sorted(conflicting_duplicate_ids),
+            "reuse_same_key": False,
+        }
+
+    mismatched_digest_ids = sorted(
+        item["receipt_id"]
+        for item in relevant
+        if item["payload_digest"] is not None and item["payload_digest"] != payload_digest
+    )
+    if mismatched_digest_ids:
+        return {
+            "state": "conflict",
+            "reason": "payload_digest_mismatch",
+            "receipt_ids": mismatched_digest_ids,
+            "reuse_same_key": False,
+        }
+
+    completed_ids = sorted(item["receipt_id"] for item in relevant if item["status"] == "completed")
+    failed_ids = sorted(item["receipt_id"] for item in relevant if item["status"] == "failed")
+    not_executed_ids = sorted(item["receipt_id"] for item in relevant if item["status"] == "not_executed")
+    in_progress_ids = sorted(item["receipt_id"] for item in relevant if item["status"] == "in_progress")
+    unknown_ids = sorted(item["receipt_id"] for item in relevant if item["status"] == "unknown")
+
+    if completed_ids and (failed_ids or not_executed_ids or in_progress_ids):
+        return {
+            "state": "conflict",
+            "reason": "conflicting_receipt_statuses",
+            "receipt_ids": sorted(set(completed_ids + failed_ids + not_executed_ids + in_progress_ids)),
+            "reuse_same_key": False,
+        }
+
+    if completed_ids:
+        return {
+            "state": "completed",
+            "reason": "terminal_completed_receipt",
+            "receipt_ids": completed_ids,
+            "reuse_same_key": False,
+        }
+
+    if in_progress_ids:
+        return {
+            "state": "unknown",
+            "reason": "execution_in_progress",
+            "receipt_ids": in_progress_ids,
+            "reuse_same_key": False,
+        }
+
+    dedupe_ok, dedupe_reason = _evaluate_dedupe_contract()
+
+    if (not_executed_ids or failed_ids) and not unknown_ids:
+        reason = "confirmed_terminal_failure" if failed_ids else "confirmed_not_executed"
+        return {
+            "state": "retryable",
+            "reason": reason,
+            "receipt_ids": sorted(set(not_executed_ids + failed_ids)),
+            "reuse_same_key": dedupe_ok,
+        }
+
+    if dedupe_ok:
+        return {
+            "state": "retryable",
+            "reason": dedupe_reason,
+            "receipt_ids": sorted(set(unknown_ids + not_executed_ids + failed_ids)),
+            "reuse_same_key": True,
+        }
+
+    return {
+        "state": "unknown",
+        "reason": dedupe_reason,
+        "receipt_ids": sorted(set(unknown_ids + not_executed_ids + failed_ids)),
+        "reuse_same_key": False,
+    }
+
+
 __all__ = [
     "TASK_STATUSES",
     "WORKER_RESULT_STATUSES",
     "DISPATCH_MODES",
+    "EXTERNAL_EFFECT_STATES",
+    "EXTERNAL_RECEIPT_STATUSES",
     "validate_task_dag",
     "find_ready_tasks",
     "TaskLedger",
@@ -1938,4 +2147,5 @@ __all__ = [
     "ToolBudget",
     "artifact_fingerprint",
     "ArtifactCheckpoints",
+    "reconcile_external_effect",
 ]

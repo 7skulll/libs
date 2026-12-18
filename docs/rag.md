@@ -56,3 +56,27 @@ assert fused[0][0] in ("c1", "c2")
 
 - `parse_grounded_answer(raw_text, allowed_citation_ids, ...) -> dict`：严格解析模型输出的 JSON 回答，拒绝重复键、`NaN`/`Infinity`、控制字符、非法 `source_ids` 及状态矛盾；校验不通过抛 `ContractViolationError`。
 - `render_grounded_answer(payload, sources, *, refusal_texts=None) -> dict`：由服务端渲染 `[1][2]` 引用标记（代码块围栏后自动换行）并只返回实际被引用的来源。
+
+## 版本绑定与精确文本锚点核验
+
+`parse_grounded_answer()` 校验回答格式与来源 ID 存在性，而 `check_quote_anchors(snapshots, citations, *, coordinate_profile="unicode_codepoint", max_matches=20) -> dict` 进一步核验每条直接引文是否真实锚定在指定来源版本快照的唯一位置：
+
+- **严格版本绑定**：先按 `source_id` 与 `version_digest` 绑定快照；缺快照、缺版本摘要或坐标体系不一致归入 `unknown`，版本摘要不符归入 `version_mismatch`。
+- **显式坐标与前后文消歧**：提供半开区间 `[start, end)` 时直接核对区间文本与可选 `prefix`/`suffix`；未提供坐标时在快照内做严格精确匹配，多处命中时仅通过 `prefix`/`suffix` 消歧，无法唯一确定或超过 `max_matches` 上限时归入 `ambiguous`，不擅自择一，不做模糊匹配。
+- **统一坐标单位**：支持 `unicode_codepoint`（默认）、`utf8_byte` 与 `utf16_code_unit`（`COORDINATE_PROFILES`），拒绝隐式混用；落于多字节字符或代理对中间的区间归入 `missing`（`invalid_coordinate_boundary`）。
+- **无 I/O**：不抓网页、不修改原文或输入、不调用模型。
+
+```python
+from libs.rag_kit import check_quote_anchors
+
+text = "第一章：仅限工作日生效。\n第二章：仅限工作日生效。例外见附录。"
+report = check_quote_anchors(
+    [{"source_id": "policy", "version_digest": "v2", "text": text}],
+    [
+        {"citation_id": "c1", "source_id": "policy", "version_digest": "v2", "quote": "仅限工作日生效。", "suffix": "例外见附录"},
+        {"citation_id": "c2", "source_id": "policy", "version_digest": "v1", "quote": "仅限工作日生效。"},
+    ],
+)
+assert [item["citation_id"] for item in report["verified"]] == ["c1"]
+assert [item["citation_id"] for item in report["version_mismatch"]] == ["c2"]
+```

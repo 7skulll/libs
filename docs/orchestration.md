@@ -66,6 +66,7 @@
 - `check_merge_cleanliness(repo_root, source_ref, target_ref="HEAD") -> dict` — 只读合并冲突预检（`git merge-tree`）
 - `validate_scope_isolation(task_scopes) -> dict` / `verify_worktree_scope(changed_paths, owned_paths) -> dict` — 派单前所有权隔离检查与交付后越界校验
 - `detect_orchestration_stall(ledger_snapshot, events, *, now=None, idle_seconds=900.0, repeat_threshold=3) -> dict` — 死锁、任务停滞与重复失败循环检测
+- `reconcile_external_effect(intent, observations, *, dedupe_contract=None, as_of=None) -> dict` — 外部动作结果不明时按回执与幂等合约判定已完成、可重试、冲突或未知（`EXTERNAL_EFFECT_STATES` / `EXTERNAL_RECEIPT_STATUSES` 为合法枚举集合）
 
 ## 组合示例
 
@@ -126,5 +127,34 @@ with TemporaryDirectory() as directory:
 
 - `ToolBudget(*, max_calls, timeout_ms, clock=None)`：单 Run 同步预留式调用配额与单调截止时间账本。每次工具执行前调用 `admit(call_id)` 预留额度，失败或策略否决不退还；重复 `call_id` 拒批（`duplicate_call_identity`）；单调时钟超期或倒退冻结为 `time_budget_exhausted` / `clock_invalid`。纯内存无外部 I/O。
 - `artifact_fingerprint(parameters, inputs=()) -> str` / `ArtifactCheckpoints(directory)`：面向可重放本地文件产出步骤的独占写锁检查点管理器。进入上下文获取 OS 非阻塞文件锁，执行前与提交前两次校验输入指纹，复用时验证产物非符号链接且 SHA-256 完整，避免静默复用脏产物。
+
+## 外部动作回执对账与重试判定
+
+`EventLog` 与 `StepMemo` 只管理本地事实与缓存。当外部动作（如内容发布、工单提交、外部 API 写入）可能已执行但 Worker 丢失回包时，使用 `reconcile_external_effect()` 结合外部系统采集的回执与幂等合约作出保守判定：
+
+- **纯计算、无 I/O**：不发起网络请求、不执行重试、不读取系统时钟（依赖 `expires_at` 时必须显式传入 `as_of`），不修改输入。
+- **冲突单列（`conflict`）**：同 `operation_key` 对应不同 `payload_digest`、同一 `receipt_id` 内容矛盾、或同时存在 `completed` 与 `failed`/`not_executed`/`in_progress` 回执时，一律报冲突并禁止重试。
+- **无回执不等于未执行**：`observations` 为空或包含 `unknown` 时，只有 `dedupe_contract` 明确声明支持、作用域精确匹配且处于有效期（半开区间 `as_of < expires_at`，或 `never_expires=True`）时，才返回 `state="retryable"` 且 `reuse_same_key=True`（要求沿用原键）；其余情况保留 `state="unknown"`。
+- **明确未执行或终态失败**：所有相关回执均为 `not_executed` 或 `failed` 时返回 `retryable`；存在 `in_progress` 时返回 `unknown`。
+
+```python
+from libs.orchestration_kit import reconcile_external_effect
+
+intent = {
+    "operation_key": "publish-2026-12-18-01",
+    "target_scope": "zhihu:article",
+    "payload_digest": "sha256:abc123",
+}
+contract = {
+    "supported": True,
+    "scope": "zhihu:article",
+    "expires_at": "2026-12-18T06:00:00Z",
+}
+res = reconcile_external_effect(intent, [], dedupe_contract=contract, as_of="2026-12-18T05:30:00Z")
+assert res["state"] == "retryable" and res["reuse_same_key"] is True
+
+expired = reconcile_external_effect(intent, [], dedupe_contract=contract, as_of="2026-12-18T06:00:00Z")
+assert expired["state"] == "unknown" and expired["reason"] == "dedupe_contract_expired"
+```
 
 [查看 orchestration_kit 实现](../orchestration_kit.py)

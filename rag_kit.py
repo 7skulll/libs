@@ -9,7 +9,7 @@
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from itertools import islice
@@ -909,4 +909,351 @@ def render_grounded_answer(
         "answer_segments": segments,
         "answer_protocol": ANSWER_PROTOCOL_VERSION,
         "sources": [deepcopy(src) for src in sources if src.get("citation_id") in used],
+    }
+
+
+# ---------------------------------------------------------------------------
+# 6. Version-Bound Exact Quote Anchor Verification
+# ---------------------------------------------------------------------------
+
+COORDINATE_PROFILES = frozenset({"unicode_codepoint", "utf8_byte", "utf16_code_unit"})
+
+
+def _require_non_empty_str(value: Any, field: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise InputInvalidError(f"{field} must be a non-empty string")
+    return value.strip()
+
+
+def _text_unit_length(text: str, profile: str) -> int:
+    if profile == "unicode_codepoint":
+        return len(text)
+    if profile == "utf8_byte":
+        return len(text.encode("utf-8"))
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _codepoint_span_to_profile(text: str, cp_start: int, cp_end: int, profile: str) -> tuple[int, int]:
+    if profile == "unicode_codepoint":
+        return cp_start, cp_end
+    if profile == "utf8_byte":
+        start_u = len(text[:cp_start].encode("utf-8"))
+        end_u = start_u + len(text[cp_start:cp_end].encode("utf-8"))
+        return start_u, end_u
+    start_u = len(text[:cp_start].encode("utf-16-le")) // 2
+    end_u = start_u + len(text[cp_start:cp_end].encode("utf-16-le")) // 2
+    return start_u, end_u
+
+
+def _profile_span_to_codepoint(
+    text: str,
+    start: int,
+    end: int,
+    profile: str,
+) -> tuple[int, int] | None:
+    """将指定坐标体系下的半开区间 ``[start, end)`` 映射到 Unicode 码点区间；若落在多字节/代理对中间则返回 ``None``。"""
+    if profile == "unicode_codepoint":
+        return start, end
+    if profile == "utf8_byte":
+        raw = text.encode("utf-8")
+        try:
+            prefix_text = raw[:start].decode("utf-8")
+            slice_text = raw[start:end].decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+        cp_start = len(prefix_text)
+        return cp_start, cp_start + len(slice_text)
+    raw = text.encode("utf-16-le")
+    try:
+        prefix_text = raw[: start * 2].decode("utf-16-le")
+        slice_text = raw[start * 2 : end * 2].decode("utf-16-le")
+    except UnicodeDecodeError:
+        return None
+    cp_start = len(prefix_text)
+    return cp_start, cp_start + len(slice_text)
+
+
+def _context_matches(text: str, cp_start: int, cp_end: int, prefix: str | None, suffix: str | None) -> bool:
+    if prefix is not None and not text[:cp_start].endswith(prefix):
+        return False
+    if suffix is not None and not text[cp_end:].startswith(suffix):
+        return False
+    return True
+
+
+def check_quote_anchors(
+    snapshots: Sequence[Mapping[str, Any]],
+    citations: Sequence[Mapping[str, Any]],
+    *,
+    coordinate_profile: str = "unicode_codepoint",
+    max_matches: int = 20,
+) -> dict[str, Any]:
+    """核验直接引文是否严格锚定在指定来源版本快照的唯一文本位置。
+
+    输入：
+        - ``snapshots``：固定版本快照序列，每项需含 ``source_id``、``version_digest``（非空字符串）与 ``text``（字符串）；
+          同一 ``source_id`` 不可重复出现。
+        - ``citations``：待核验引文序列，每项需含 ``source_id`` 与非空 ``quote``；可选 ``citation_id``、
+          ``version_digest``、半开区间 ``start``/``end``（须成对提供）、``prefix``/``suffix`` 与 ``coordinate_profile``。
+        - ``coordinate_profile``：坐标单位，支持 ``"unicode_codepoint"``（默认）、``"utf8_byte"``、``"utf16_code_unit"``，
+          禁止隐式混用。
+        - ``max_matches``：无显式坐标时全文精确匹配上限（正整数，默认 20）；超过上限归入 ``ambiguous``。
+    输出：
+        ``{"verified", "ambiguous", "missing", "version_mismatch", "unknown", "summary"}``，
+        每组按输入顺序保留详细核验结果与坐标区间。
+    副作用：无（纯计算，不抓取网页、不修改原文或输入、不调用模型、不做模糊匹配）。
+    失败：参数类型、``coordinate_profile``、``max_matches``、重复 ``source_id`` 或非法坐标格式抛 ``InputInvalidError``。
+    """
+    if coordinate_profile not in COORDINATE_PROFILES:
+        raise InputInvalidError(
+            f"coordinate_profile must be one of {sorted(COORDINATE_PROFILES)}, got: {coordinate_profile!r}"
+        )
+    if type(max_matches) is not int or max_matches < 1:
+        raise InputInvalidError("max_matches must be a positive integer")
+    if isinstance(snapshots, (str, bytes)) or not isinstance(snapshots, Sequence):
+        raise InputInvalidError("snapshots must be a sequence of mappings")
+    if isinstance(citations, (str, bytes)) or not isinstance(citations, Sequence):
+        raise InputInvalidError("citations must be a sequence of mappings")
+
+    snapshot_map: dict[str, dict[str, Any]] = {}
+    for idx, snap in enumerate(snapshots):
+        if not isinstance(snap, Mapping):
+            raise InputInvalidError(f"snapshots[{idx}] must be a mapping")
+        source_id = _require_non_empty_str(snap.get("source_id"), f"snapshots[{idx}].source_id")
+        version_digest = _require_non_empty_str(snap.get("version_digest"), f"snapshots[{idx}].version_digest")
+        text = snap.get("text")
+        if not isinstance(text, str):
+            raise InputInvalidError(f"snapshots[{idx}].text must be a string")
+        if source_id in snapshot_map:
+            raise InputInvalidError(f"Duplicate source_id in snapshots: {source_id!r}")
+        snapshot_map[source_id] = {
+            "source_id": source_id,
+            "version_digest": version_digest,
+            "text": text,
+            "unit_len": _text_unit_length(text, coordinate_profile),
+        }
+
+    verified: list[dict[str, Any]] = []
+    ambiguous: list[dict[str, Any]] = []
+    missing: list[dict[str, Any]] = []
+    version_mismatch: list[dict[str, Any]] = []
+    unknown: list[dict[str, Any]] = []
+
+    for idx, cite in enumerate(citations):
+        if not isinstance(cite, Mapping):
+            raise InputInvalidError(f"citations[{idx}] must be a mapping")
+        raw_cid = cite.get("citation_id")
+        citation_id = (
+            _require_non_empty_str(raw_cid, f"citations[{idx}].citation_id")
+            if raw_cid is not None
+            else f"citation_{idx}"
+        )
+        source_id = _require_non_empty_str(cite.get("source_id"), f"citations[{idx}].source_id")
+        quote = cite.get("quote")
+        if not isinstance(quote, str) or not quote:
+            raise InputInvalidError(f"citations[{idx}].quote must be a non-empty string")
+
+        raw_version = cite.get("version_digest")
+        if raw_version is not None and (not isinstance(raw_version, str) or not raw_version.strip()):
+            raise InputInvalidError(f"citations[{idx}].version_digest must be a non-empty string or None")
+        cite_version = raw_version.strip() if isinstance(raw_version, str) else None
+
+        raw_profile = cite.get("coordinate_profile")
+        if raw_profile is not None and (not isinstance(raw_profile, str) or not raw_profile.strip()):
+            raise InputInvalidError(f"citations[{idx}].coordinate_profile must be a non-empty string or None")
+        cite_profile = raw_profile.strip() if isinstance(raw_profile, str) else None
+
+        prefix = cite.get("prefix")
+        if prefix is not None and not isinstance(prefix, str):
+            raise InputInvalidError(f"citations[{idx}].prefix must be a string or None")
+        suffix = cite.get("suffix")
+        if suffix is not None and not isinstance(suffix, str):
+            raise InputInvalidError(f"citations[{idx}].suffix must be a string or None")
+
+        start = cite.get("start")
+        end = cite.get("end")
+        if (start is None) != (end is None):
+            raise InputInvalidError(f"citations[{idx}] must provide both start and end or neither")
+        if start is not None:
+            if type(start) is not int or type(end) is not int or start < 0 or end <= start:
+                raise InputInvalidError(
+                    f"citations[{idx}] start/end must be integers with 0 <= start < end"
+                )
+
+        base_record = {
+            "citation_id": citation_id,
+            "source_id": source_id,
+            "version_digest": cite_version,
+            "quote": quote,
+            "coordinate_profile": coordinate_profile,
+        }
+
+        if cite_profile is not None and cite_profile != coordinate_profile:
+            unknown.append(
+                {
+                    **base_record,
+                    "reason": "coordinate_profile_mismatch",
+                    "citation_coordinate_profile": cite_profile,
+                }
+            )
+            continue
+
+        if cite_version is None:
+            unknown.append({**base_record, "reason": "missing_version_digest"})
+            continue
+
+        snap = snapshot_map.get(source_id)
+        if snap is None:
+            unknown.append({**base_record, "reason": "missing_snapshot"})
+            continue
+
+        if snap["version_digest"] != cite_version:
+            version_mismatch.append(
+                {
+                    **base_record,
+                    "reason": "version_digest_mismatch",
+                    "snapshot_version_digest": snap["version_digest"],
+                }
+            )
+            continue
+
+        text: str = snap["text"]
+        if start is not None and end is not None:
+            if end > snap["unit_len"]:
+                missing.append(
+                    {
+                        **base_record,
+                        "start": start,
+                        "end": end,
+                        "reason": "span_out_of_bounds",
+                    }
+                )
+                continue
+            cp_span = _profile_span_to_codepoint(text, start, end, coordinate_profile)
+            if cp_span is None:
+                missing.append(
+                    {
+                        **base_record,
+                        "start": start,
+                        "end": end,
+                        "reason": "invalid_coordinate_boundary",
+                    }
+                )
+                continue
+            cp_start, cp_end = cp_span
+            if text[cp_start:cp_end] != quote:
+                missing.append(
+                    {
+                        **base_record,
+                        "start": start,
+                        "end": end,
+                        "reason": "quote_mismatch_at_span",
+                    }
+                )
+                continue
+            if not _context_matches(text, cp_start, cp_end, prefix, suffix):
+                missing.append(
+                    {
+                        **base_record,
+                        "start": start,
+                        "end": end,
+                        "reason": "context_mismatch_at_span",
+                    }
+                )
+                continue
+            verified.append(
+                {
+                    **base_record,
+                    "start": start,
+                    "end": end,
+                    "match_mode": "explicit_span",
+                }
+            )
+            continue
+
+        # 无显式坐标：全文严格匹配并用前后文消歧
+        raw_hits: list[tuple[int, int]] = []
+        search_from = 0
+        truncated = False
+        while True:
+            pos = text.find(quote, search_from)
+            if pos == -1:
+                break
+            if len(raw_hits) >= max_matches:
+                truncated = True
+                break
+            raw_hits.append((pos, pos + len(quote)))
+            search_from = pos + 1
+
+        if not raw_hits:
+            missing.append({**base_record, "reason": "quote_not_found"})
+            continue
+
+        if truncated:
+            ambiguous.append(
+                {
+                    **base_record,
+                    "reason": "match_limit_exceeded",
+                    "match_count": len(raw_hits),
+                    "truncated": True,
+                }
+            )
+            continue
+
+        has_context = prefix is not None or suffix is not None
+        filtered = (
+            [hit for hit in raw_hits if _context_matches(text, hit[0], hit[1], prefix, suffix)]
+            if has_context
+            else raw_hits
+        )
+
+        if not filtered:
+            missing.append({**base_record, "reason": "context_mismatch"})
+            continue
+
+        if len(filtered) == 1:
+            cp_start, cp_end = filtered[0]
+            u_start, u_end = _codepoint_span_to_profile(text, cp_start, cp_end, coordinate_profile)
+            mode = "disambiguated_by_context" if len(raw_hits) > 1 else "exact_quote"
+            verified.append(
+                {
+                    **base_record,
+                    "start": u_start,
+                    "end": u_end,
+                    "match_mode": mode,
+                }
+            )
+            continue
+
+        candidate_spans = [
+            list(_codepoint_span_to_profile(text, s, e, coordinate_profile))
+            for s, e in filtered
+        ]
+        ambiguous.append(
+            {
+                **base_record,
+                "reason": "multiple_matches_after_context" if has_context else "multiple_matches",
+                "match_count": len(filtered),
+                "truncated": False,
+                "candidate_spans": candidate_spans,
+            }
+        )
+
+    total = len(citations)
+    return {
+        "verified": verified,
+        "ambiguous": ambiguous,
+        "missing": missing,
+        "version_mismatch": version_mismatch,
+        "unknown": unknown,
+        "summary": {
+            "total": total,
+            "verified": len(verified),
+            "ambiguous": len(ambiguous),
+            "missing": len(missing),
+            "version_mismatch": len(version_mismatch),
+            "unknown": len(unknown),
+            "coordinate_profile": coordinate_profile,
+            "all_verified": total > 0 and len(verified) == total,
+        },
     }

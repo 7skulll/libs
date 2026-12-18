@@ -94,6 +94,7 @@
 | 文件所有权隔离、越界检查、停滞与死循环检测 | `libs.orchestration_kit.validate_scope_isolation`、`libs.orchestration_kit.verify_worktree_scope`、`libs.orchestration_kit.detect_orchestration_stall` | 派单前防文件范围重叠、交付后验越界，检测死锁与重复失败循环 | [文件所有权与停滞检测](docs/orchestration.md#文件所有权与停滞检测) |
 | 增量工作区 SHA-256 快照、非 Git 文件差异、单 Run 重复调用防循环 | `libs.orchestration_kit.snapshot_workspace_manifest`、`libs.orchestration_kit.diff_workspace_manifests`、`libs.orchestration_kit.RepeatCallGuard` | 复用未变文件摘要做有界目录 diff；单 Run 连续相同调用拒绝且写操作后自动重置 | [增量工作区清单与单 Run 防循环守卫](docs/orchestration.md#增量工作区清单与单-run-防循环守卫) |
 | 单 Run 工具配额、单调截止时间、多文件产物检查点 | `libs.orchestration_kit.ToolBudget`、`libs.orchestration_kit.artifact_fingerprint`、`libs.orchestration_kit.ArtifactCheckpoints` | 同步预留工具调用额度与单调超时控制；独占锁校验输入/产物指纹实现可重放断点续跑 | [同步预留工具预算与文件产物检查点](docs/orchestration.md#同步预留工具预算与文件产物检查点) |
+| 外部动作回执对账、幂等合约、结果不明重试判定 | `libs.orchestration_kit.reconcile_external_effect` | 按外部回执与幂等窗口区分已完成、可同键重试、冲突与未知，禁止无回执盲目重放 | [外部动作回执对账与重试判定](docs/orchestration.md#外部动作回执对账与重试判定) |
 
 ### 测试验证与 AI 评测
 
@@ -114,6 +115,7 @@
 | 结构感知切片、表格/代码按行切分、重叠对齐 | `libs.rag_kit.split_text`、`libs.rag_kit.chunk_blocks` | 按标题/表格/代码结构与 token 预算递归切片并消除尾块碎片 | [结构感知文档切片](docs/rag.md#结构感知文档切片) |
 | 多路 RRF 融合、精确去重、近重复软降权 | `libs.rag_kit.fuse_ranked_lists`、`libs.rag_kit.dedupe_candidates`、`libs.rag_kit.diversify_candidates` | 融合向量与关键词召回列表，保留出处并对近重复做 5-gram 软降权 | [多路召回融合与近重复软降权](docs/rag.md#多路召回融合与近重复软降权) |
 | KMP 切片重叠拼接、严格引用协议校验与渲染 | `libs.rag_kit.join_fragments`、`libs.rag_kit.parse_grounded_answer`、`libs.rag_kit.render_grounded_answer` | 去除相邻切片重叠、校验 JSON 来源编号并由服务端渲染 `[1][2]` 引用 | [严格来源引用协议与渲染](docs/rag.md#严格来源引用协议与渲染) |
+| 引文版本绑定、精确文本锚点、前后文消歧、坐标单位核验 | `libs.rag_kit.check_quote_anchors` | 核验直接引文在指定版本快照中的唯一文本位置与坐标，拒绝版本漂移与歧义匹配 | [版本绑定与精确文本锚点核验](docs/rag.md#版本绑定与精确文本锚点核验) |
 
 ### 音视频制作
 

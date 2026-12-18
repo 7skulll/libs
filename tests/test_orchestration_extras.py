@@ -7,6 +7,7 @@ from libs.orchestration_kit import (
     ArtifactCheckpoints,
     ToolBudget,
     artifact_fingerprint,
+    reconcile_external_effect,
 )
 
 
@@ -87,3 +88,222 @@ def test_artifact_checkpoints_reuse_and_invalidation(tmp_path):
 
         with pytest.raises(ContractViolationError):
             ckpt.run("render_card", fp, mutating_produce, suffix=".txt")
+
+
+def test_reconcile_external_effect_completed_and_filtering():
+    intent = {
+        "operation_key": "pub-2026-12-18-01",
+        "target_scope": "zhihu:article",
+        "payload_digest": "sha256:aaa",
+    }
+    observations = [
+        # Unrelated key/scope must be ignored
+        {
+            "receipt_id": "r-other",
+            "operation_key": "pub-other",
+            "target_scope": "zhihu:article",
+            "status": "failed",
+        },
+        {
+            "receipt_id": "r-1",
+            "operation_key": "pub-2026-12-18-01",
+            "target_scope": "zhihu:article",
+            "status": "completed",
+            "payload_digest": "sha256:aaa",
+            "observed_at": "2026-12-18T05:00:00Z",
+        },
+        # Exact duplicate receipt collapses cleanly
+        {
+            "receipt_id": "r-1",
+            "operation_key": "pub-2026-12-18-01",
+            "target_scope": "zhihu:article",
+            "status": "completed",
+            "payload_digest": "sha256:aaa",
+        },
+    ]
+    res = reconcile_external_effect(intent, observations)
+    assert res == {
+        "state": "completed",
+        "reason": "terminal_completed_receipt",
+        "receipt_ids": ["r-1"],
+        "reuse_same_key": False,
+    }
+
+
+def test_reconcile_external_effect_conflicts():
+    intent = {
+        "operation_key": "op-1",
+        "target_scope": "wechat:draft",
+        "payload_digest": "sha256:expected",
+    }
+    # Same key, different payload digest
+    res_payload = reconcile_external_effect(
+        intent,
+        [
+            {
+                "receipt_id": "r-mismatch",
+                "operation_key": "op-1",
+                "target_scope": "wechat:draft",
+                "status": "completed",
+                "payload_digest": "sha256:other",
+            }
+        ],
+    )
+    assert res_payload["state"] == "conflict"
+    assert res_payload["reason"] == "payload_digest_mismatch"
+    assert res_payload["receipt_ids"] == ["r-mismatch"]
+    assert res_payload["reuse_same_key"] is False
+
+    # Conflicting duplicate receipt_id
+    res_dup = reconcile_external_effect(
+        intent,
+        [
+            {
+                "receipt_id": "r-1",
+                "operation_key": "op-1",
+                "target_scope": "wechat:draft",
+                "status": "completed",
+            },
+            {
+                "receipt_id": "r-1",
+                "operation_key": "op-1",
+                "target_scope": "wechat:draft",
+                "status": "failed",
+            },
+        ],
+    )
+    assert res_dup["state"] == "conflict"
+    assert res_dup["reason"] == "conflicting_duplicate_receipt"
+
+    # Conflicting statuses across receipts
+    res_status = reconcile_external_effect(
+        intent,
+        [
+            {
+                "receipt_id": "r-1",
+                "operation_key": "op-1",
+                "target_scope": "wechat:draft",
+                "status": "completed",
+            },
+            {
+                "receipt_id": "r-2",
+                "operation_key": "op-1",
+                "target_scope": "wechat:draft",
+                "status": "failed",
+            },
+        ],
+    )
+    assert res_status["state"] == "conflict"
+    assert res_status["reason"] == "conflicting_receipt_statuses"
+    assert res_status["receipt_ids"] == ["r-1", "r-2"]
+
+
+def test_reconcile_external_effect_dedupe_and_unknown_semantics():
+    intent = {
+        "operation_key": "op-2",
+        "target_scope": "github:issue",
+        "payload_digest": "sha256:111",
+    }
+    # Empty observations without dedupe contract must NOT be treated as retryable
+    res_empty = reconcile_external_effect(intent, [])
+    assert res_empty == {
+        "state": "unknown",
+        "reason": "no_dedupe_contract",
+        "receipt_ids": [],
+        "reuse_same_key": False,
+    }
+
+    # Valid dedupe window (as_of < expires_at) allows retry with same key
+    contract = {
+        "supported": True,
+        "scope": "github:issue",
+        "expires_at": "2026-12-18T06:00:00Z",
+    }
+    res_valid = reconcile_external_effect(
+        intent,
+        [],
+        dedupe_contract=contract,
+        as_of="2026-12-18T05:59:59Z",
+    )
+    assert res_valid == {
+        "state": "retryable",
+        "reason": "protected_by_dedupe_contract",
+        "receipt_ids": [],
+        "reuse_same_key": True,
+    }
+
+    # Half-open boundary: as_of == expires_at is expired
+    res_expired = reconcile_external_effect(
+        intent,
+        [],
+        dedupe_contract=contract,
+        as_of="2026-12-18T06:00:00Z",
+    )
+    assert res_expired["state"] == "unknown"
+    assert res_expired["reason"] == "dedupe_contract_expired"
+
+    # Missing as_of with expiring contract stays unknown (no implicit wall clock)
+    res_no_clock = reconcile_external_effect(intent, [], dedupe_contract=contract)
+    assert res_no_clock["state"] == "unknown"
+    assert res_no_clock["reason"] == "dedupe_window_unknown"
+
+    # Scope mismatch
+    res_scope = reconcile_external_effect(
+        intent,
+        [],
+        dedupe_contract={"supported": True, "scope": "github:pr", "never_expires": True},
+    )
+    assert res_scope["state"] == "unknown"
+    assert res_scope["reason"] == "dedupe_scope_mismatch"
+
+    # in_progress stays unknown even with valid dedupe contract
+    res_running = reconcile_external_effect(
+        intent,
+        [
+            {
+                "receipt_id": "r-run",
+                "operation_key": "op-2",
+                "target_scope": "github:issue",
+                "status": "in_progress",
+            }
+        ],
+        dedupe_contract={"supported": True, "scope": "github:issue", "never_expires": True},
+    )
+    assert res_running["state"] == "unknown"
+    assert res_running["reason"] == "execution_in_progress"
+
+    # Confirmed not_executed is retryable even without dedupe contract
+    res_not_exec = reconcile_external_effect(
+        intent,
+        [
+            {
+                "receipt_id": "r-none",
+                "operation_key": "op-2",
+                "target_scope": "github:issue",
+                "status": "not_executed",
+            }
+        ],
+    )
+    assert res_not_exec == {
+        "state": "retryable",
+        "reason": "confirmed_not_executed",
+        "receipt_ids": ["r-none"],
+        "reuse_same_key": False,
+    }
+
+
+def test_reconcile_external_effect_validation_errors():
+    intent = {
+        "operation_key": "op-3",
+        "target_scope": "api:send",
+        "payload_digest": "sha256:xyz",
+    }
+    with pytest.raises(InputInvalidError):
+        reconcile_external_effect({}, [])
+    with pytest.raises(InputInvalidError):
+        reconcile_external_effect(
+            intent,
+            [{"receipt_id": "r1", "operation_key": "op-3", "target_scope": "api:send", "status": "bogus"}],
+        )
+    with pytest.raises(InputInvalidError):
+        reconcile_external_effect(intent, [], dedupe_contract={"supported": "yes"})
